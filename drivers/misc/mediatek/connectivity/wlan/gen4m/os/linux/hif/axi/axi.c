@@ -307,6 +307,13 @@ int hifAxiRemove(void)
 	struct mt66xx_chip_info *prChipInfo;
 
 	prDriverData = get_platform_driver_data();
+	/*
+	 * exitWlan() calls this before the bus is unregistered, also when the
+	 * AXI probe never ran or failed: the driver core has then cleared the
+	 * drvdata, and there is nothing of ours to switch off.
+	 */
+	if (!prDriverData)
+		return 0;
 	prChipInfo = prDriverData->chip_info;
 
 #if (CFG_SUPPORT_CONNINFRA == 1)

@@ -1137,11 +1137,12 @@ INT32 mtk_wcn_consys_hw_rst(UINT32 co_clock_type)
 		}
 		rpm = pm_runtime_resume_and_get(&g_pdev->dev);
 		if (rpm) {
+			/* no conn domain: its registers must not be touched */
 			WMT_PLAT_PR_ERR("conn domain resume failed in reset (%d)\n", rpm);
-			iRet += rpm;
-		} else {
-			g_conn_ref_held = true;
+			mtk_consys_set_chip_reset_status(0);
+			return iRet + rpm;
 		}
+		g_conn_ref_held = true;
 	}
 
 	/* Write Wi-Fi calibration data back to EMI */

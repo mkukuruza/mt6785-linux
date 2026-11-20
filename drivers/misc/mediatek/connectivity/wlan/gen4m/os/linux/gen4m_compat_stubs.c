@@ -19,20 +19,9 @@
 
 #include "gl_os.h"
 
-/* connsys -> gen4m: request a WiFi subsystem reset. The vendor connsys driver
- * calls these; the bodies live in gen4m's gl_rst.c reset state machine only
- * when CFG_WMT_RESET_API_SUPPORT pulls them in. Stub returns "reset complete"
- * so callers proceed; no actual reset is performed here. */
-int __weak wifi_reset_start(void)
-{
-	return 0;
-}
-
-int __weak wifi_reset_end(enum ENUM_RESET_STATUS status)
-{
-	(void)status;
-	return 0;
-}
+/* wifi_reset_start(), wifi_reset_end() and update_driver_loaded_status() are
+ * provided by wmt_drv's /dev/wmtWifi node (wmt_wifi_trigger.c), as by the
+ * vendor wlan adaptor: a weak copy here would shadow them inside this module. */
 
 /* connsys/cdev -> gen4m: low-latency-mode query. Default: not in LL mode. */
 uint32_t __weak get_low_latency_mode(void)
@@ -41,13 +30,8 @@ uint32_t __weak get_low_latency_mode(void)
 }
 
 /* wmtWifi cdev <-> gen4m registration glue (provided by the vendor wmt char
- * device in production). No-op: the begonia bring-up path enables WiFi via the
- * Stage-1 wmt_drv / /dev/wmtWifi, not these gen4m-registered callbacks. */
-void __weak update_driver_loaded_status(uint8_t loaded)
-{
-	(void)loaded;
-}
-
+ * device in production). No-op: /dev/wmtWifi in this port has no mode or
+ * NVRAM-buffer writes, so nothing calls these handlers. */
 void __weak register_set_p2p_mode_handler(set_p2p_mode handler)
 {
 	(void)handler;

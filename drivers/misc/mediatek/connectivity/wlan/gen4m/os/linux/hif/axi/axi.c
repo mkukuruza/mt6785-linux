@@ -387,7 +387,15 @@ static int axiDmaSetup(struct platform_device *pdev,
 	ret = _init_resv_mem(pdev);
 	if (ret)
 		goto exit;
-	ret = of_reserved_mem_device_init(&pdev->dev);
+	/*
+	 * devm: the region is released when the device unbinds or this probe
+	 * fails. Without the release the device keeps dev->dma_mem after an
+	 * unload, the next probe gets -EBUSY from dma_assign_coherent_memory(),
+	 * the driver core drops the drvdata and never sees the WMT callbacks
+	 * registered: Wi-Fi does not come back after a module reload (WMT
+	 * opid 0x20 fails with -2) and the next rmmod oopses in hifAxiRemove.
+	 */
+	ret = devm_of_reserved_mem_device_init(&pdev->dev);
 	if (ret) {
 		DBGLOG(INIT, ERROR, "of_reserved_mem_device_init failed(%d).\n",
 				ret);

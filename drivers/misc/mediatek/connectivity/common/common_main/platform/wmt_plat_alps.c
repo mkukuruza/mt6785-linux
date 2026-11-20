@@ -426,6 +426,17 @@ INT32 wmt_plat_deinit(VOID)
 {
 	INT32 iret = 0;
 
+	/*
+	 * 0. give the BGF wake line back. It is requested on every power-on
+	 * (mtk_wcn_consys_hw_gpio_ctrl(1)) and freed only by a power-off, so a
+	 * power-on that fails after the request (the MCU did not boot) leaves
+	 * it held. Unloading wmt_drv then leaves an irqaction whose handler and
+	 * name point into the freed module: the next insmod gets -EBUSY
+	 * ("Flags mismatch irq 296"), and the line would jump into freed memory
+	 * if it fired. Freeing here is a no-op when it is not held.
+	 */
+	wmt_plat_eirq_ctrl(PIN_BGF_EINT, PIN_STA_DEINIT);
+
 	/* 1. de-init hw */
 	if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
 		iret += mtk_wcn_consys_hw_deinit();

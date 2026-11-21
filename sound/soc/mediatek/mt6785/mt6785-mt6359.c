@@ -102,8 +102,14 @@ SND_SOC_DAILINK_DEFS(modem_pcm2,
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
-/* The headset jack the codec's accessory detection reports into */
-static struct snd_soc_jack mt6785_mt6359_jack;
+#define MT6785_MAX_AUX_DEVS	2
+
+struct mt6785_mt6359_priv {
+	struct snd_soc_jack jack;
+	struct snd_soc_component *accdet;
+	struct snd_soc_aux_dev aux_devs[MT6785_MAX_AUX_DEVS];
+	struct snd_soc_dai_link_component aux_dlc[MT6785_MAX_AUX_DEVS];
+};
 
 static struct snd_soc_jack_pin mt6785_mt6359_jack_pins[] = {
 	{
@@ -115,9 +121,6 @@ static struct snd_soc_jack_pin mt6785_mt6359_jack_pins[] = {
 		.mask = SND_JACK_MICROPHONE,
 	},
 };
-
-/* The codec's accessory detection, found through mediatek,accdet at probe */
-static struct snd_soc_component *mt6785_mt6359_accdet;
 
 /*
  * The board's jack. The codec has the electrical ends of these paths
@@ -353,21 +356,22 @@ static int mt6785_mt6359_init(struct snd_soc_pcm_runtime *rtd)
 	 * card publishes it and hands it to that block, which reports plug,
 	 * unplug and the headset's buttons through it.
 	 */
-	if (!mt6785_mt6359_accdet)
+	struct mt6785_mt6359_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+
+	if (!priv || !priv->accdet)
 		return 0;
 
 	ret = snd_soc_card_jack_new_pins(rtd->card, "Headset Jack",
 					 SND_JACK_HEADSET | SND_JACK_BTN_0 |
 					 SND_JACK_BTN_1 | SND_JACK_BTN_2 |
 					 SND_JACK_BTN_3,
-					 &mt6785_mt6359_jack,
+					 &priv->jack,
 					 mt6785_mt6359_jack_pins,
 					 ARRAY_SIZE(mt6785_mt6359_jack_pins));
 	if (ret)
 		return ret;
 
-	return mt6359_accdet_enable_jack_detect(mt6785_mt6359_accdet,
-						&mt6785_mt6359_jack);
+	return mt6359_accdet_enable_jack_detect(priv->accdet, &priv->jack);
 }
 
 static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
@@ -436,27 +440,24 @@ static struct snd_soc_card mt6785_mt6359_card = {
 	.num_dapm_routes = ARRAY_SIZE(mt6785_mt6359_routes),
 };
 
-/*
- * The two amplifiers are not DAIs: they take their audio in analog from the
- * codec and are switched by the sound card's DAPM graph. Each one joins the
- * card as an auxiliary component, and the routes that carry audio into them
- * come from the board's "audio-routing" property ("Spk Amp" <- "LINEOUT L" and
- * "Rcv Amp" <- "Receiver"), which is why the two i2c nodes carry
- * sound-name-prefix "Spk" and "Rcv".
- */
-static struct snd_soc_aux_dev mt6785_mt6359_aux_devs[2];
-static struct snd_soc_dai_link_component mt6785_mt6359_aux_dlc[2];
-
 static int mt6785_mt6359_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt6785_mt6359_card;
+	struct mt6785_mt6359_priv *priv;
 	struct device *dev = &pdev->dev;
 	struct device_node *platform_node, *accdet_node;
 	struct platform_device *accdet_pdev;
 	struct snd_soc_dai_link *link;
 	int i, ret;
 
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
 	card->dev = dev;
+	card->aux_dev = NULL;
+	card->num_aux_devs = 0;
+	snd_soc_card_set_drvdata(card, priv);
 
 	ret = snd_soc_of_parse_card_name(card, "model");
 	if (ret)
@@ -478,7 +479,7 @@ static int mt6785_mt6359_dev_probe(struct platform_device *pdev)
 	if (accdet_node) {
 		accdet_pdev = of_find_device_by_node(accdet_node);
 		if (accdet_pdev) {
-			mt6785_mt6359_accdet =
+			priv->accdet =
 				snd_soc_lookup_component(&accdet_pdev->dev, NULL);
 			put_device(&accdet_pdev->dev);
 		}
@@ -492,13 +493,13 @@ static int mt6785_mt6359_dev_probe(struct platform_device *pdev)
 	}
 
 	ret = of_count_phandle_with_args(dev->of_node, "aux-devs", NULL);
-	if (ret > 0 && ret <= ARRAY_SIZE(mt6785_mt6359_aux_devs)) {
-		card->aux_dev = mt6785_mt6359_aux_devs;
+	if (ret > 0 && ret <= ARRAY_SIZE(priv->aux_devs)) {
+		card->aux_dev = priv->aux_devs;
 		card->num_aux_devs = ret;
 		for (i = 0; i < ret; i++) {
-			mt6785_mt6359_aux_dlc[i].of_node =
+			priv->aux_dlc[i].of_node =
 				of_parse_phandle(dev->of_node, "aux-devs", i);
-			mt6785_mt6359_aux_devs[i].dlc = mt6785_mt6359_aux_dlc[i];
+			priv->aux_devs[i].dlc = priv->aux_dlc[i];
 		}
 	}
 

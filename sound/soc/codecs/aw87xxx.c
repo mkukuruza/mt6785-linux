@@ -26,8 +26,10 @@
  *    parts with a DSP, which none of the five above has.
  */
 
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/slab.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -81,6 +83,14 @@ static const char * const aw87xxx_mode_name[AW87XXX_MODE_MAX] = {
  * @mode: the scene currently programmed
  * @lock: serialises register and reset access
  */
+struct aw87xxx_profile {
+	u8 *pairs;
+	unsigned int reg_num;
+	bool loaded;
+	bool requested;
+	struct completion done;
+};
+
 struct aw87xxx {
 	struct device *dev;
 	struct i2c_client *client;
@@ -88,7 +98,16 @@ struct aw87xxx {
 	u8 chipid;
 	u32 channel;
 	enum aw87xxx_mode mode;
-	struct mutex lock; /* serialises register and reset access */
+	enum aw87xxx_mode wanted_mode;
+	bool removed;
+	struct aw87xxx_profile profiles[AW87XXX_MODE_MAX];
+	struct mutex lock; /* serialises register, profile cache and reset access */
+};
+
+struct aw87xxx_fw_req {
+	struct aw87xxx *priv;
+	enum aw87xxx_mode mode;
+	char name[AW87XXX_CFG_NAME_MAX];
 };
 
 static const char *aw87xxx_part_name(u8 chipid)
@@ -166,28 +185,15 @@ static int aw87xxx_write_pairs(struct aw87xxx *priv, const char *name,
 	return 0;
 }
 
-static int aw87xxx_load_profile(struct aw87xxx *priv, enum aw87xxx_mode mode)
+static int aw87xxx_parse_profile(struct aw87xxx *priv, const char *name,
+				 const struct firmware *fw,
+				 const u8 **out_pairs, unsigned int *out_count)
 {
-	char name[AW87XXX_CFG_NAME_MAX];
-	const struct firmware *fw;
-	const u8 *data, *pairs;
+	const u8 *data = fw->data;
+	const u8 *pairs;
 	u32 check_sum, header_ver, data_type, data_ver, data_len, reg_len;
 	u32 val_len, reg_num, sum = 0;
 	unsigned int i;
-	int ret;
-
-	snprintf(name, sizeof(name), "aw87xxx_pid_%02x_%s_%u.bin", priv->chipid,
-		 aw87xxx_mode_name[mode], priv->channel);
-
-	ret = request_firmware(&fw, name, priv->dev);
-	if (ret) {
-		/* A board without the profile files simply keeps the defaults. */
-		dev_warn(priv->dev, "no profile %s: %d\n", name, ret);
-		return ret;
-	}
-
-	data = fw->data;
-	ret = 0;
 
 	if (!aw87xxx_fw_is_container(data, fw->size)) {
 		/*
@@ -197,15 +203,16 @@ static int aw87xxx_load_profile(struct aw87xxx *priv, enum aw87xxx_mode mode)
 		if (fw->size < 2 || fw->size % 2) {
 			dev_warn(priv->dev, "%s: %zu bytes, not a register list\n",
 				 name, fw->size);
-			goto out;
+			return -EINVAL;
 		}
-		ret = aw87xxx_write_pairs(priv, name, data, fw->size / 2);
-		goto out;
+		*out_pairs = data;
+		*out_count = fw->size / 2;
+		return 0;
 	}
 
 	if (fw->size < AW87XXX_BIN_HEADER_LEN) {
 		dev_warn(priv->dev, "%s: shorter than its header\n", name);
-		goto out;
+		return -EINVAL;
 	}
 
 	check_sum = aw87xxx_le32(data);
@@ -221,13 +228,13 @@ static int aw87xxx_load_profile(struct aw87xxx *priv, enum aw87xxx_mode mode)
 	    data_ver != AW87XXX_BIN_DATA_VERSION ||
 	    reg_len != 1 || val_len != 1) {
 		dev_warn(priv->dev, "%s: unsupported container\n", name);
-		goto out;
+		return -EINVAL;
 	}
 
 	if (AW87XXX_BIN_HEADER_LEN + data_len > fw->size ||
 	    data_len < sizeof(u32)) {
 		dev_warn(priv->dev, "%s: bad length %u\n", name, data_len);
-		goto out;
+		return -EINVAL;
 	}
 
 	for (i = 4; i < AW87XXX_BIN_HEADER_LEN + data_len; i++)
@@ -235,7 +242,7 @@ static int aw87xxx_load_profile(struct aw87xxx *priv, enum aw87xxx_mode mode)
 	if (sum != check_sum) {
 		dev_warn(priv->dev, "%s: checksum 0x%08x, computed 0x%08x\n",
 			 name, check_sum, sum);
-		goto out;
+		return -EINVAL;
 	}
 
 	pairs = data + AW87XXX_BIN_HEADER_LEN;
@@ -243,20 +250,109 @@ static int aw87xxx_load_profile(struct aw87xxx *priv, enum aw87xxx_mode mode)
 	if (reg_num != (data_len - sizeof(u32)) / 2) {
 		dev_warn(priv->dev, "%s: %u registers in %u bytes\n", name,
 			 reg_num, data_len);
+		return -EINVAL;
+	}
+
+	*out_pairs = pairs + sizeof(u32);
+	*out_count = reg_num;
+	return 0;
+}
+
+static int aw87xxx_apply_cached(struct aw87xxx *priv, enum aw87xxx_mode mode)
+{
+	struct aw87xxx_profile *prof;
+	int ret;
+
+	if (mode >= AW87XXX_MODE_MAX)
+		return -EINVAL;
+
+	priv->wanted_mode = mode;
+	prof = &priv->profiles[mode];
+	if (!prof->loaded || !prof->pairs) {
+		dev_dbg(priv->dev, "profile %s not cached yet, keeping defaults\n",
+			aw87xxx_mode_name[mode]);
+		return 0;
+	}
+
+	ret = aw87xxx_write_pairs(priv, aw87xxx_mode_name[mode],
+				  prof->pairs, prof->reg_num);
+	if (!ret) {
+		priv->mode = mode;
+		dev_dbg(priv->dev, "%s: programmed from cache\n",
+			aw87xxx_mode_name[mode]);
+	}
+	return ret;
+}
+
+static void aw87xxx_fw_cb(const struct firmware *fw, void *context)
+{
+	struct aw87xxx_fw_req *req = context;
+	struct aw87xxx *priv = req->priv;
+	const u8 *pairs = NULL;
+	unsigned int reg_num = 0;
+	u8 *copy;
+
+	if (!fw) {
+		dev_warn(priv->dev, "no async profile %s\n", req->name);
 		goto out;
 	}
 
-	ret = aw87xxx_write_pairs(priv, name, pairs + sizeof(u32), reg_num);
-
-out:
-	release_firmware(fw);
-
-	if (!ret) {
-		priv->mode = mode;
-		dev_dbg(priv->dev, "%s: programmed\n", name);
+	if (aw87xxx_parse_profile(priv, req->name, fw, &pairs, &reg_num) == 0 &&
+	    reg_num > 0) {
+		copy = kmemdup(pairs, (size_t)reg_num * 2, GFP_KERNEL);
+		if (copy) {
+			mutex_lock(&priv->lock);
+			if (priv->removed) {
+				kfree(copy);
+			} else {
+				kfree(priv->profiles[req->mode].pairs);
+				priv->profiles[req->mode].pairs = copy;
+				priv->profiles[req->mode].reg_num = reg_num;
+				priv->profiles[req->mode].loaded = true;
+				if (priv->wanted_mode == req->mode)
+					aw87xxx_apply_cached(priv, req->mode);
+			}
+			mutex_unlock(&priv->lock);
+		}
 	}
 
-	return ret;
+	release_firmware(fw);
+out:
+	complete_all(&priv->profiles[req->mode].done);
+	put_device(priv->dev);
+	kfree(req);
+}
+
+static void aw87xxx_request_profile_async(struct aw87xxx *priv,
+					  enum aw87xxx_mode mode)
+{
+	struct aw87xxx_fw_req *req;
+	int ret;
+
+	init_completion(&priv->profiles[mode].done);
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req) {
+		complete_all(&priv->profiles[mode].done);
+		return;
+	}
+
+	req->priv = priv;
+	req->mode = mode;
+	snprintf(req->name, sizeof(req->name), "aw87xxx_pid_%02x_%s_%u.bin",
+		 priv->chipid, aw87xxx_mode_name[mode], priv->channel);
+
+	priv->profiles[mode].requested = true;
+	get_device(priv->dev);
+	ret = request_firmware_nowait(THIS_MODULE, true, req->name, priv->dev,
+				      GFP_KERNEL, req, aw87xxx_fw_cb);
+	if (ret) {
+		dev_warn(priv->dev, "async firmware request %s failed: %d\n",
+			 req->name, ret);
+		priv->profiles[mode].requested = false;
+		complete_all(&priv->profiles[mode].done);
+		put_device(priv->dev);
+		kfree(req);
+	}
 }
 
 static void aw87xxx_reset(struct aw87xxx *priv)
@@ -280,15 +376,14 @@ static int aw87xxx_amp_event(struct snd_soc_dapm_widget *w,
 	mutex_lock(&priv->lock);
 
 	/*
-	 * A profile that cannot be programmed is reported by the loader and
-	 * leaves the part at its power-on defaults; it must not fail the
-	 * sound-card path itself.
+	 * Apply cached register profiles only; never perform blocking filesystem
+	 * I/O inside DAPM power callbacks.
 	 */
 	if (event & SND_SOC_DAPM_POST_PMU) {
 		aw87xxx_reset(priv);
-		aw87xxx_load_profile(priv, AW87XXX_MODE_MUSIC);
+		aw87xxx_apply_cached(priv, AW87XXX_MODE_MUSIC);
 	} else if (event & SND_SOC_DAPM_PRE_PMD) {
-		aw87xxx_load_profile(priv, AW87XXX_MODE_OFF);
+		aw87xxx_apply_cached(priv, AW87XXX_MODE_OFF);
 	}
 
 	mutex_unlock(&priv->lock);
@@ -324,6 +419,7 @@ static int aw87xxx_probe(struct i2c_client *client)
 	priv->dev = &client->dev;
 	priv->client = client;
 	mutex_init(&priv->lock);
+	i2c_set_clientdata(client, priv);
 
 	ret = device_property_read_u32(priv->dev, "awinic,pa-channel",
 				       &priv->channel);
@@ -349,21 +445,45 @@ static int aw87xxx_probe(struct i2c_client *client)
 
 	priv->chipid = chipid;
 	priv->mode = AW87XXX_MODE_MAX;
+	priv->wanted_mode = AW87XXX_MODE_OFF;
 
 	dev_info(priv->dev, "%s at 0x%02x, pa-channel %u\n",
 		 aw87xxx_part_name(chipid), client->addr, priv->channel);
 
 	/*
-	 * Leave the part in its off scene until a path powers it up. A missing
-	 * or unreadable profile is not a reason to fail: the amplifier works
-	 * with its power-on defaults, and the sound card must still come up.
+	 * Leave the part reset and preload OFF/MUSIC profiles asynchronously so
+	 * probe never blocks waiting on rootfs and DAPM never touches the VFS.
 	 */
 	aw87xxx_reset(priv);
-	aw87xxx_load_profile(priv, AW87XXX_MODE_OFF);
+	aw87xxx_request_profile_async(priv, AW87XXX_MODE_OFF);
+	aw87xxx_request_profile_async(priv, AW87XXX_MODE_MUSIC);
 
 	return devm_snd_soc_register_component(priv->dev,
 					       &aw87xxx_component_driver,
 					       NULL, 0);
+}
+
+static void aw87xxx_remove(struct i2c_client *client)
+{
+	struct aw87xxx *priv = i2c_get_clientdata(client);
+	unsigned int i;
+
+	mutex_lock(&priv->lock);
+	priv->removed = true;
+	mutex_unlock(&priv->lock);
+
+	for (i = 0; i < AW87XXX_MODE_MAX; i++) {
+		if (priv->profiles[i].requested)
+			wait_for_completion(&priv->profiles[i].done);
+	}
+
+	mutex_lock(&priv->lock);
+	for (i = 0; i < AW87XXX_MODE_MAX; i++) {
+		kfree(priv->profiles[i].pairs);
+		priv->profiles[i].pairs = NULL;
+		priv->profiles[i].loaded = false;
+	}
+	mutex_unlock(&priv->lock);
 }
 
 static const struct of_device_id aw87xxx_of_match[] = {
@@ -384,6 +504,7 @@ static struct i2c_driver aw87xxx_driver = {
 		.of_match_table = aw87xxx_of_match,
 	},
 	.probe = aw87xxx_probe,
+	.remove = aw87xxx_remove,
 	.id_table = aw87xxx_i2c_id,
 };
 module_i2c_driver(aw87xxx_driver);

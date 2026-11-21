@@ -706,6 +706,15 @@
  * The headset jack is the codec's ACCDET block; mediatek,accdet points at it so
  * the machine driver can attach the jack to that component.
  */
+&mt6359codec {
+	/*
+	 * AIN0 (main mic) and AIN2 (top mic) are analog electret microphones (ACC = 1).
+	 * mt6359_parse_dt() reads these properties from pmic's audio-codec child node.
+	 */
+	mediatek,mic-type-0 = <1>;
+	mediatek,mic-type-2 = <1>;
+};
+
 &{/} {
 	sound: sound {
 		compatible = "mediatek,mt6785-mt6359-sound";
@@ -713,18 +722,6 @@
 		mediatek,platform = <&afe>;
 		mediatek,accdet = <&pmic>;
 		aux-devs = <&spk_amp>, <&rcv_amp>;
-
-		/*
-		 * The board's microphone types, which decide the codec's analog capture settings:
-		 * the codec reads mux_select[MUX_MIC_TYPE_n] from these and its DCC bits follow
-		 * IS_DCC_BASE(mic_type) - vendor mt6359.c:3487-3497, the same condition mainline
-		 * uses (mt6359.c:2439-2452, mt_dcc_clk_connect). Left unset, every type defaults to
-		 * IDLE (mt6359.c:3051-3075 prints "use default (0)"), which is neither of the two
-		 * microphones on the board. AIN0 and AIN2 carry analog electret microphones, so
-		 * both are ACC (1).
-		 */
-		mediatek,mic-type-0 = <1>;
-		mediatek,mic-type-2 = <1>;
 
 		audio-routing =
 			"Spk Amp", "LINEOUT L",

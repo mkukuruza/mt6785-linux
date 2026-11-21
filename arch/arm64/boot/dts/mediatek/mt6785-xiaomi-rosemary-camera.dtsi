@@ -253,21 +253,21 @@
  * state the bootloader left them.
  */
 &pio {
-	cam_mclk0_4ma: cam-mclk0-4ma {
+	cam_mclk0_4ma: cam-mclk0-pins {
 		pins-cmd-dat {
 			pinmux = <PINMUX_GPIO116__FUNC_CMMCLK0>;
 			drive-strength = <4>;
 		};
 	};
 
-	cam_mclk3_4ma: cam-mclk3-4ma {
+	cam_mclk3_4ma: cam-mclk3-pins {
 		pins-cmd-dat {
 			pinmux = <PINMUX_GPIO121__FUNC_CMMCLK3>;
 			drive-strength = <4>;
 		};
 	};
 
-	cam_mclk2_4ma: cam-mclk2-4ma {
+	cam_mclk2_4ma: cam-mclk2-pins {
 		pins-cmd-dat {
 			pinmux = <PINMUX_GPIO120__FUNC_CMMCLK2>;
 			drive-strength = <4>;

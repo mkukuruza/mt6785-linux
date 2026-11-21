@@ -525,7 +525,9 @@ static void mtk_dsi_ps_control(struct mtk_dsi *dsi, bool config_vact)
 	if (config_vact) {
 		vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
 		writel(vact_nl, dsi->regs + DSI_VACT_NL);
-		if (!dsi->driver_data->has_hstx_cklp_auto)
+		if (dsi->driver_data->has_hstx_cklp_auto)
+			writel(HSTX_CKL_WC_AUTO, dsi->regs + DSI_HSTX_CKL_WC);
+		else
 			writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
 	}
 	writel(ps_val, dsi->regs + DSI_PSCTRL);
@@ -870,7 +872,7 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
 	return 0;
 }
 
-static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
+static irqreturn_t mtk_dsi_irq_thread(int irq, void *dev_id)
 {
 	struct mtk_dsi *dsi = dev_id;
 	u32 status, tmp = 0;
@@ -887,20 +889,18 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 
 	if (status) {
 		/*
-		 * Acknowledge the read until the engine is idle again. This used to
-		 * be an unbounded `do { } while (tmp & DSI_BUSY)`, which hangs the
-		 * whole machine in interrupt context when the engine never goes
-		 * idle: trial 4 (poco-m5s/evidence/disp-trial4/pstore-console.txt)
-		 * died there with DSI_INTSTA 0x80001790, BUSY still set, and no
-		 * oops or lockup report before the hardware watchdog. Bound it and
-		 * say so instead.
+		 * Acknowledge the read until the engine is idle again in threaded
+		 * IRQ context so we never busy-wait for milliseconds in hard-IRQ.
 		 */
-		for (i = 0; i < 1000; i++) {
+		for (i = 0; i < 120; i++) {
 			mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
 			tmp = readl(dsi->regs + DSI_INTSTA);
 			if (!(tmp & DSI_BUSY))
 				break;
-			udelay(4);
+			if (i < 16)
+				udelay(4);
+			else
+				usleep_range(30, 50);
 		}
 
 		if (tmp & DSI_BUSY)
@@ -1763,9 +1763,29 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to register DSI host\n");
 
+	/*
+	 * Mask and clear any interrupts left enabled by the bootloader before
+	 * taking the line, with DSI engine/digital clocks temporarily enabled.
+	 */
+	ret = clk_prepare_enable(dsi->engine_clk);
+	if (ret < 0) {
+		mipi_dsi_host_unregister(&dsi->host);
+		return dev_err_probe(dev, ret, "Failed to enable DSI engine clk\n");
+	}
+	ret = clk_prepare_enable(dsi->digital_clk);
+	if (ret < 0) {
+		clk_disable_unprepare(dsi->engine_clk);
+		mipi_dsi_host_unregister(&dsi->host);
+		return dev_err_probe(dev, ret, "Failed to enable DSI digital clk\n");
+	}
+	writel(0, dsi->regs + DSI_INTEN);
 	writel(0, dsi->regs + DSI_INTSTA);
-	ret = devm_request_irq(&pdev->dev, irq_num, mtk_dsi_irq,
-			       IRQF_TRIGGER_NONE, dev_name(&pdev->dev), dsi);
+	clk_disable_unprepare(dsi->digital_clk);
+	clk_disable_unprepare(dsi->engine_clk);
+
+	ret = devm_request_threaded_irq(&pdev->dev, irq_num, NULL,
+					mtk_dsi_irq_thread,
+					IRQF_ONESHOT, dev_name(&pdev->dev), dsi);
 	if (ret) {
 		mipi_dsi_host_unregister(&dsi->host);
 		return dev_err_probe(&pdev->dev, ret, "Failed to request DSI irq\n");

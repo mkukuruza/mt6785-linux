@@ -361,20 +361,36 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 	if (ret && (ret != -EINVAL))
 		return dev_err_probe(dev, ret, "Failed to get rdma fifo size\n");
 
+	priv->data = of_device_get_match_data(dev);
+	platform_set_drvdata(pdev, priv);
+
+	pm_runtime_enable(dev);
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		pm_runtime_disable(dev);
+		return dev_err_probe(dev, ret, "Failed to resume rdma power domain\n");
+	}
+	ret = clk_prepare_enable(priv->clk);
+	if (ret) {
+		pm_runtime_put_sync(dev);
+		pm_runtime_disable(dev);
+		return dev_err_probe(dev, ret, "Failed to enable rdma clk\n");
+	}
+
 	/* Disable and clear pending interrupts */
 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
 
+	clk_disable_unprepare(priv->clk);
+	pm_runtime_put_sync(dev);
+
 	ret = devm_request_irq(dev, irq, mtk_disp_rdma_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
-	if (ret < 0)
+	if (ret < 0) {
+		pm_runtime_disable(dev);
 		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
-
-	priv->data = of_device_get_match_data(dev);
-
-	platform_set_drvdata(pdev, priv);
-
-	pm_runtime_enable(dev);
+	}
 
 	ret = component_add(dev, &mtk_disp_rdma_component_ops);
 	if (ret) {

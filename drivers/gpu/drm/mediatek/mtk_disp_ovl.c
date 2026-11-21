@@ -13,7 +13,6 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/reset.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 
 #include "mtk_crtc.h"
@@ -595,7 +594,7 @@ void mtk_ovl_bgclr_in_off(struct device *dev)
 static int mtk_disp_ovl_bind(struct device *dev, struct device *master,
 			     void *data)
 {
-	return device_reset_optional(dev);
+	return 0;
 }
 
 static void mtk_disp_ovl_unbind(struct device *dev, struct device *master,
@@ -655,19 +654,30 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 	 * there is someone to tell. The OVL keeps scanning out the loader's
 	 * picture, only its interrupts stop.
 	 */
+	pm_runtime_enable(dev);
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		pm_runtime_disable(dev);
+		return dev_err_probe(dev, ret, "failed to resume ovl power domain\n");
+	}
 	ret = clk_prepare_enable(priv->clk);
-	if (ret)
+	if (ret) {
+		pm_runtime_put_sync(dev);
+		pm_runtime_disable(dev);
 		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
+	}
 	writel(0, priv->regs + DISP_REG_OVL_INTEN);
 	writel(0, priv->regs + DISP_REG_OVL_INTSTA);
 	clk_disable_unprepare(priv->clk);
+	pm_runtime_put_sync(dev);
 
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
-	if (ret < 0)
+	if (ret < 0) {
+		pm_runtime_disable(dev);
 		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
-
-	pm_runtime_enable(dev);
+	}
 
 	ret = component_add(dev, &mtk_disp_ovl_component_ops);
 	if (ret) {

@@ -68,6 +68,7 @@ struct mtk_crtc {
 	/* lock for display hardware access */
 	struct mutex			hw_lock;
 	bool				config_updating;
+	bool				boot_quiesced;
 	/* lock for config_updating to cmd buffer */
 	spinlock_t			config_lock;
 
@@ -387,6 +388,19 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	if (ret < 0) {
 		drm_err(dev, "Failed to enable component clocks: %d\n", ret);
 		goto err_mutex_unprepare;
+	}
+
+	/*
+	 * Quiesce any active bootloader display pipeline in strict order
+	 * (MUTEX -> OVL -> RDMA -> ... -> DSI) once before DRM connects and
+	 * reprograms the path, preventing torn scanout or wedged OVL engines
+	 * on cold-boot handover.
+	 */
+	if (!mtk_crtc->boot_quiesced) {
+		mtk_mutex_disable(mtk_crtc->mutex);
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+			mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+		mtk_crtc->boot_quiesced = true;
 	}
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {

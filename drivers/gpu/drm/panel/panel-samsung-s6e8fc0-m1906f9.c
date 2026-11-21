@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 
@@ -46,6 +47,8 @@ struct s6e8fc0_ctx {
 	const struct s6e8fc0_panel_desc *desc;
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
+	struct mutex state_lock;
+	bool enabled;
 };
 
 static inline
@@ -301,7 +304,7 @@ static const struct s6e8fc0_panel_desc s6e8fc0_k7_38_0c_0a_desc = {
 	.rail_delay_us = s6e8fc0_k7_38_0c_0a_rail_delays,
 	.num_supplies = ARRAY_SIZE(s6e8fc0_k7_38_0c_0a_supplies),
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
-		      MIPI_DSI_CLOCK_NON_CONTINUOUS,
+		      MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM,
 	.max_brightness = 2047,
 	.default_brightness = 1023,
 };
@@ -365,9 +368,10 @@ static int s6e8fc0_prepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
+	mutex_lock(&ctx->state_lock);
 	ret = s6e8fc0_power_on(ctx);
 	if (ret < 0)
-		return ret;
+		goto out_unlock;
 
 	ctx->desc->reset(ctx);
 
@@ -376,8 +380,32 @@ static int s6e8fc0_prepare(struct drm_panel *panel)
 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		s6e8fc0_power_off(ctx);
-		return ret;
+		goto out_unlock;
 	}
+
+out_unlock:
+	mutex_unlock(&ctx->state_lock);
+	return ret;
+}
+
+static int s6e8fc0_enable(struct drm_panel *panel)
+{
+	struct s6e8fc0_ctx *ctx = to_s6e8fc0_ctx(panel);
+
+	mutex_lock(&ctx->state_lock);
+	ctx->enabled = true;
+	mutex_unlock(&ctx->state_lock);
+
+	return 0;
+}
+
+static int s6e8fc0_disable(struct drm_panel *panel)
+{
+	struct s6e8fc0_ctx *ctx = to_s6e8fc0_ctx(panel);
+
+	mutex_lock(&ctx->state_lock);
+	ctx->enabled = false;
+	mutex_unlock(&ctx->state_lock);
 
 	return 0;
 }
@@ -388,18 +416,23 @@ static int s6e8fc0_unprepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
+	mutex_lock(&ctx->state_lock);
+	ctx->enabled = false;
 	ret = ctx->desc->off(ctx);
 	if (ret < 0)
 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	s6e8fc0_power_off(ctx);
+	mutex_unlock(&ctx->state_lock);
 
 	return 0;
 }
 
 static const struct drm_panel_funcs s6e8fc0_panel_funcs = {
 	.prepare = s6e8fc0_prepare,
+	.enable = s6e8fc0_enable,
+	.disable = s6e8fc0_disable,
 	.unprepare = s6e8fc0_unprepare,
 	.get_modes = s6e8fc0_get_modes,
 };
@@ -409,55 +442,56 @@ static const struct drm_panel_funcs s6e8fc0_panel_funcs = {
  * is on and the DSI link is in video mode, i.e. between drm_panel_enable() and
  * drm_panel_disable(). Outside that window it stays in bl->props and
  * drm_panel_enable() sends it through backlight_enable() once the panel is up.
- * Without this check a brightness restore at boot (systemd-backlight) or any
- * sysfs write during an unblank went out in the middle of the panel's init
- * sequence and broke it (20.11, poco-m5s/evidence/comb64-boot-a/).
+ * All enabled and dsi->mode_flags transitions are serialized under state_lock.
  */
-static bool s6e8fc0_bl_can_send(struct backlight_device *bl)
-{
-	struct s6e8fc0_ctx *ctx = mipi_dsi_get_drvdata(bl_get_data(bl));
-
-	return ctx->panel.enabled;
-}
-
 static int s6e8fc0_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct s6e8fc0_ctx *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
-	int ret;
+	unsigned long saved_flags;
+	int ret = 0;
 
-	if (!s6e8fc0_bl_can_send(bl))
-		return 0;
+	mutex_lock(&ctx->state_lock);
+	if (!ctx->enabled)
+		goto out_unlock;
 
+	saved_flags = dsi->mode_flags;
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (ret < 0)
-		return ret;
+	dsi->mode_flags = saved_flags;
 
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
-	return 0;
+out_unlock:
+	mutex_unlock(&ctx->state_lock);
+	return ret;
 }
 
 static int s6e8fc0_bl_get_brightness(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct s6e8fc0_ctx *ctx = mipi_dsi_get_drvdata(dsi);
+	unsigned long saved_flags;
 	u16 brightness;
 	int ret;
 
-	if (!s6e8fc0_bl_can_send(bl))
-		return bl->props.brightness;
+	mutex_lock(&ctx->state_lock);
+	if (!ctx->enabled) {
+		ret = bl->props.brightness;
+		goto out_unlock;
+	}
 
+	saved_flags = dsi->mode_flags;
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
-	if (ret < 0)
-		return ret;
+	dsi->mode_flags = saved_flags;
+	if (ret >= 0)
+		ret = brightness;
 
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
-	return brightness;
+out_unlock:
+	mutex_unlock(&ctx->state_lock);
+	return ret;
 }
 
 static const struct backlight_ops s6e8fc0_bl_ops = {
@@ -505,6 +539,9 @@ static int s6e8fc0_probe(struct mipi_dsi_device *dsi)
 				     "Failed to get reset-gpios\n");
 
 	ctx->dsi = dsi;
+	ret = devm_mutex_init(dev, &ctx->state_lock);
+	if (ret)
+		return ret;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	dsi->lanes = 4;

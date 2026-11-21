@@ -182,7 +182,6 @@ struct ccci_dpmaif {
 	struct sk_buff **drb_skb;
 	dma_addr_t *drb_skb_dma;
 	spinlock_t tx_lock;
-	bool tx_stopped;
 
 	struct net_device __rcu *links[NUM_LINKS];
 };
@@ -361,15 +360,17 @@ static void rx_payload(struct ccci_dpmaif *dp, const struct dpmaif_pit *pit)
 	dp->bat_skb[bid] = NULL;
 	dma_unmap_single(dp->dev, dp->bat_skb_dma[bid], RX_BUF_SIZE,
 			 DMA_FROM_DEVICE);
-	off = addr - dp->bat_skb_dma[bid];
-	if (off + len > RX_BUF_SIZE || dp->rx_drop) {
+	if (addr < dp->bat_skb_dma[bid] ||
+	    addr - dp->bat_skb_dma[bid] >= RX_BUF_SIZE ||
+	    len > RX_BUF_SIZE - (addr - dp->bat_skb_dma[bid]) || dp->rx_drop) {
 		if (!dp->rx_drop)
 			dev_err_ratelimited(dp->dev,
-					    "PIT %u: %#x len %u off %llu dropped\n",
-					    dp->pit_rd, w0, len, off);
+					    "PIT %u: %#x len %u addr %pad dropped\n",
+					    dp->pit_rd, w0, len, &addr);
 		dev_kfree_skb_any(skb);
 		return;
 	}
+	off = addr - dp->bat_skb_dma[bid];
 	skb_reserve(skb, off);
 	skb_put(skb, len);
 	rx_deliver(dp, skb);
@@ -425,16 +426,15 @@ static void tx_release(struct ccci_dpmaif *dp)
 		}
 		dp->drb_rel = ring_next(i, DRB_ENTRIES);
 	}
-	if (dp->tx_stopped) {
+	if (DRB_ENTRIES - 1 - ring_used(dp->drb_rel, dp->drb_wr, DRB_ENTRIES) >= 2) {
 		int i;
 
-		dp->tx_stopped = false;
 		rcu_read_lock();
 		for (i = 0; i < NUM_LINKS; i++) {
 			struct net_device *ndev = rcu_dereference(dp->links[i]);
 
-			if (ndev)
-				netif_wake_queue(ndev);
+			if (ndev && netif_queue_stopped(ndev))
+				netif_tx_wake_queue(netdev_get_tx_queue(ndev, 0));
 		}
 		rcu_read_unlock();
 	}
@@ -472,8 +472,7 @@ static netdev_tx_t link_xmit(struct sk_buff *skb, struct net_device *ndev)
 
 	spin_lock_bh(&dp->tx_lock);
 	if (DRB_ENTRIES - 1 - ring_used(dp->drb_rel, dp->drb_wr, DRB_ENTRIES) < 2) {
-		dp->tx_stopped = true;
-		netif_stop_queue(ndev);
+		netif_tx_stop_queue(netdev_get_tx_queue(ndev, 0));
 		spin_unlock_bh(&dp->tx_lock);
 		dma_unmap_single(dp->dev, addr, len, DMA_TO_DEVICE);
 		return NETDEV_TX_BUSY;
@@ -813,7 +812,7 @@ static int hw_init(struct ccci_dpmaif *dp)
 	memset(dp->drb, 0, DRB_ENTRIES * sizeof(*dp->drb));
 	dp->pit_rd = dp->bat_wr = dp->bat_rel = 0;
 	dp->drb_wr = dp->drb_rel = 0;
-	dp->rx_drop = dp->tx_stopped = false;
+	dp->rx_drop = false;
 
 	rmw(dp->infra_mem, 0, INFRA_PROT_DPMAIF);
 	writel(0x7f, dp->pd + PD_AP_CG_EN);

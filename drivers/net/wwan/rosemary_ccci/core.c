@@ -71,10 +71,10 @@ static bool m0_only;
 module_param(m0_only, bool, 0444);
 MODULE_PARM_DESC(m0_only, "stop at the M0 power-domain check");
 
-static char *stop_after = "m2";
+static char *stop_after = "m4";
 module_param(stop_after, charp, 0444);
 MODULE_PARM_DESC(stop_after,
-		 "the last stage this build runs: m0, m1, m2, m3 or m4");
+		 "the last stage this build runs: m0, m1, m2, m3 or m4 (default m4)");
 
 static const char *const state_names[] = {
 	[MD_STATE_OFF] = "off",
@@ -1999,8 +1999,14 @@ static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 
 	if (ret)
 		return ret;
-	if (on)
+	if (on) {
 		queue_work(system_long_wq, &md->boot_work);
+	} else {
+		cancel_work_sync(&md->boot_work);
+		mutex_lock(&md->lock);
+		ccci_md_stop(md);
+		mutex_unlock(&md->lock);
+	}
 	return count;
 }
 static DEVICE_ATTR_WO(boot);
@@ -2211,21 +2217,12 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	rosemary_ccci_debugfs_add(md);
 
 	/*
-	 * Start the modem from here, as stock does: in the shipping kernel the FSM's start
-	 * command comes from userspace's ccci_mdinit and the kernel itself does the work of
-	 * attaching (modem_sys1.c:436-487). A driver that waits for someone to write into
-	 * sysfs misses the modem's own handshake window entirely, which is what every trial so
-	 * far did. stop_after still decides how far the boot goes (m2 by default, m4 for a
-	 * full run to "ready").
+	 * Do not auto-start the modem from probe(): userspace (rosemary-modemd)
+	 * must open /dev/ccci_fs and /dev/ccci_rpc first, then write "1" to the
+	 * sysfs "boot" attribute. Writing "0" calls ccci_md_stop() cleanly.
 	 */
-	if (stage_limit() >= 2) {
-		dev_info(dev, "probed: starting the modem now (stop_after %s), as stock does at probe\n",
-			 stop_after ?: "?");
-		queue_work(system_long_wq, &md->boot_work);
-	} else {
-		dev_info(dev, "probed: stop_after %s, the modem stays %s until a boot request\n",
-			 stop_after ?: "?", ccci_state_name(md->state));
-	}
+	dev_info(dev, "probed: stop_after %s, waiting for explicit boot=1 request (state %s)\n",
+		 stop_after ?: "?", ccci_state_name(md->state));
 	return 0;
 }
 

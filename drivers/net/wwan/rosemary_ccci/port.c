@@ -311,19 +311,25 @@ static int wwan_tx(struct wwan_port *wp, struct sk_buff *skb)
 	size_t off, n;
 	int ret = 0;
 
-	if (port->md->state != MD_STATE_READY)
+	if (port->md->state != MD_STATE_READY) {
+		kfree_skb(skb);
 		return -ENODEV;
+	}
 	h = kmalloc(sizeof(*h) + CCCI_MTU, GFP_KERNEL);
-	if (!h)
+	if (!h) {
+		kfree_skb(skb);
 		return -ENOMEM;
+	}
 	for (off = 0; off < skb->len && ret >= 0; off += n) {
 		n = min_t(size_t, skb->len - off, CCCI_MTU);
 		memcpy(h + 1, skb->data + off, n);
 		ret = send_payload(port, h, n, true);
 	}
 	kfree(h);
-	if (ret < 0)
+	if (ret < 0) {
+		kfree_skb(skb);
 		return ret;
+	}
 	consume_skb(skb);
 	return 0;
 }
@@ -450,7 +456,7 @@ void ccci_ports_exit(struct ccci_md *md)
 	int i;
 
 	ccci_ports_online(md, false);
-	for (i = 0; i < md->num_ports; i++) {
+	for (i = md->num_ports - 1; i >= 0; i--) {
 		port_destroy(md, i);
 		skb_queue_purge(&md->ports[i].rxq);
 	}

@@ -18,10 +18,12 @@
 #include <linux/version.h>
 #include <linux/errno.h>
 #include <linux/io.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -189,6 +191,41 @@ static phys_addr_t teei_get_reserved_mem_paddr(void)
 #endif
 
 
+/*
+ * Verify the secure-world shared-memory window before mapping or registering
+ * it: if any page in [paddr, paddr + size) is backed by Linux System RAM
+ * (pfn_valid() true, i.e. not excluded by a bootloader no-map mblock), refuse
+ * with -EBUSY instead of aliasing or corrupting kernel memory.
+ */
+static int soter_validate_shm_range(phys_addr_t paddr, size_t size)
+{
+	phys_addr_t end;
+	unsigned long pfn, end_pfn;
+
+	if (size < 2 * SOTER_SHM_NUM_PRIV_PAGES * PAGE_SIZE) {
+		IMSG_ERROR("too small shared memory area (%zu)\n", size);
+		return -EINVAL;
+	}
+	if (check_add_overflow(paddr, (phys_addr_t)size, &end)) {
+		IMSG_ERROR("shared memory range overflow (0x%llx + %zu)\n",
+			   (unsigned long long)paddr, size);
+		return -EINVAL;
+	}
+
+	pfn = PFN_DOWN(paddr);
+	end_pfn = PFN_UP(end);
+	for (; pfn < end_pfn; pfn++) {
+		if (pfn_valid(pfn)) {
+			IMSG_ERROR("soter shm [0x%llx..0x%llx) overlaps Linux RAM (pfn %#lx), refusing\n",
+				   (unsigned long long)paddr,
+				   (unsigned long long)end, pfn);
+			return -EBUSY;
+		}
+	}
+
+	return 0;
+}
+
 static struct tee_shm_pool *
 soter_config_shm_memremap(void **memremaped_shm)
 {
@@ -196,6 +233,7 @@ soter_config_shm_memremap(void **memremaped_shm)
 	unsigned long vaddr;
 	phys_addr_t paddr;
 	size_t size;
+	int ret;
 	void *va;
 	struct tee_shm_pool_mem_info priv_info;
 	struct tee_shm_pool_mem_info dmabuf_info;
@@ -212,21 +250,23 @@ soter_config_shm_memremap(void **memremaped_shm)
 	reserved_mem = kmalloc(sizeof(struct reserved_mem), GFP_KERNEL);
 	if (reserved_mem == NULL) {
 		IMSG_ERROR("Failed to malloc reserved_mem struct\n");
-		return NULL;
+		return ERR_PTR(-ENOMEM);
 	}
 
 	size = teei_get_reserved_mem_size();
 	if (size == 0) {
 		IMSG_ERROR("Failed to get the reserved memory size.\n");
 		kfree(reserved_mem);
-		return NULL;
+		reserved_mem = NULL;
+		return ERR_PTR(-EINVAL);
 	}
 
 	paddr = teei_get_reserved_mem_paddr();
 	if (paddr == 0) {
 		IMSG_ERROR("Failed to reserved shared memory\n");
 		kfree(reserved_mem);
-		return NULL;
+		reserved_mem = NULL;
+		return ERR_PTR(-EINVAL);
 	}
 
 	reserved_mem->base = paddr;
@@ -236,12 +276,13 @@ soter_config_shm_memremap(void **memremaped_shm)
 	IMSG_INFO("reserved memory @ 0x%llx, size %zx\n",
 		(unsigned long long)paddr, size);
 
-	if (size < 2 * SOTER_SHM_NUM_PRIV_PAGES * PAGE_SIZE) {
-		IMSG_ERROR("too small shared memory area\n");
+	ret = soter_validate_shm_range(paddr, size);
+	if (ret) {
 #ifndef TEEI_DTS_RESERVED_MEM
-	kfree(reserved_mem);
+		kfree(reserved_mem);
+		reserved_mem = NULL;
 #endif
-		return ERR_PTR(-EINVAL);
+		return ERR_PTR(ret);
 	}
 
 	va = ioremap_cache(paddr, size);
@@ -250,8 +291,9 @@ soter_config_shm_memremap(void **memremaped_shm)
 		IMSG_ERROR("shared memory ioremap failed\n");
 #ifndef TEEI_DTS_RESERVED_MEM
 		kfree(reserved_mem);
+		reserved_mem = NULL;
 #endif
-		return ERR_PTR(-EINVAL);
+		return ERR_PTR(-ENOMEM);
 	}
 	vaddr = (unsigned long)va;
 
@@ -264,8 +306,10 @@ soter_config_shm_memremap(void **memremaped_shm)
 
 	pool = isee_shm_pool_alloc_res_mem(&priv_info, &dmabuf_info);
 	if (IS_ERR(pool)) {
+		iounmap(va);
 #ifndef TEEI_DTS_RESERVED_MEM
 		kfree(reserved_mem);
+		reserved_mem = NULL;
 #endif
 		goto out;
 	}
@@ -307,8 +351,11 @@ static int  soter_driver_init(void)
 	}
 
 	pool = soter_config_shm_memremap(&memremaped_shm);
-	if (IS_ERR(pool))
-		return PTR_ERR(pool);
+	if (IS_ERR_OR_NULL(pool)) {
+		rc = pool ? PTR_ERR(pool) : -ENOMEM;
+		pool = NULL;
+		goto err;
+	}
 	soter_priv->pool = pool;
 	soter_priv->memremaped_shm = memremaped_shm;
 

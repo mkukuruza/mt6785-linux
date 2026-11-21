@@ -171,8 +171,9 @@ static void gf_netlink_send(struct gf_dev *gf, u8 cmd)
 {
 	struct sk_buff *skb;
 	struct nlmsghdr *nlh;
+	u32 pid = READ_ONCE(gf->nl_pid);
 
-	if (!gf->nl_sk || !gf->nl_pid)
+	if (!gf->nl_sk || !pid)
 		return;
 	skb = nlmsg_new(GF_NL_MSG_LEN, GFP_ATOMIC);
 	if (!skb)
@@ -184,16 +185,17 @@ static void gf_netlink_send(struct gf_dev *gf, u8 cmd)
 	}
 	memset(nlmsg_data(nlh), 0, GF_NL_MSG_LEN);
 	*(u8 *)nlmsg_data(nlh) = cmd;
-	netlink_unicast(gf->nl_sk, skb, gf->nl_pid, MSG_DONTWAIT);
+	netlink_unicast(gf->nl_sk, skb, pid, MSG_DONTWAIT);
 }
 
 /* the HAL registers its port id by sending any message to the route */
 static void gf_netlink_recv(struct sk_buff *skb)
 {
 	struct nlmsghdr *nlh = nlmsg_hdr(skb);
+	struct gf_dev *gf = READ_ONCE(gf_global);
 
-	if (gf_global && skb->len >= NLMSG_HDRLEN)
-		gf_global->nl_pid = nlh->nlmsg_pid;
+	if (gf && skb->len >= NLMSG_HDRLEN)
+		WRITE_ONCE(gf->nl_pid, nlh->nlmsg_pid);
 }
 
 static irqreturn_t gf_irq(int irq, void *data)
@@ -302,9 +304,22 @@ static int gf_open(struct inode *inode, struct file *f)
 	return nonseekable_open(inode, f);
 }
 
+static int gf_release(struct inode *inode, struct file *f)
+{
+	struct gf_dev *gf = f->private_data;
+
+	mutex_lock(&gf->lock);
+	gf_irq_enable(gf, false);
+	gf_spi_clk(gf, false);
+	WRITE_ONCE(gf->nl_pid, 0);
+	mutex_unlock(&gf->lock);
+	return 0;
+}
+
 static const struct file_operations gf_fops = {
 	.owner = THIS_MODULE,
 	.open = gf_open,
+	.release = gf_release,
 	.unlocked_ioctl = gf_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
@@ -411,7 +426,7 @@ static int gf_probe(struct spi_device *spi)
 		ret = -ENOMEM;
 		goto err_power;
 	}
-	gf_global = gf;
+	WRITE_ONCE(gf_global, gf);
 
 	ret = alloc_chrdev_region(&gf->devno, 0, 1, "goodix_fp");
 	if (ret)
@@ -446,7 +461,7 @@ err_cdev:
 err_region:
 	unregister_chrdev_region(gf->devno, 1);
 err_nl:
-	gf_global = NULL;
+	WRITE_ONCE(gf_global, NULL);
 	netlink_kernel_release(gf->nl_sk);
 err_power:
 	regulator_disable(gf->vfp);
@@ -464,7 +479,7 @@ static void gf_remove(struct spi_device *spi)
 	unregister_chrdev_region(gf->devno, 1);
 	if (gf->irq_requested)
 		free_irq(gf->irq, gf);
-	gf_global = NULL;
+	WRITE_ONCE(gf_global, NULL);
 	netlink_kernel_release(gf->nl_sk);
 	gf_spi_clk(gf, false);
 	gpiod_set_value_cansleep(gf->reset, 1);

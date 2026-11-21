@@ -54,13 +54,9 @@ const N_VOLTAGES: u32 = 256;
 
 /// Shared mutable enable state for the four LDO outputs and the common `en-gpios` pin.
 struct EnableState {
-    en_gpio: *mut kernel::bindings::gpio_desc,
+    en_gpio: kernel::gpio::OptionalDesc,
     active_mask: u8,
 }
-
-// SAFETY: `en_gpio` is a devres-managed GPIO descriptor accessed strictly under the `Mutex`
-// while the I2C device remains bound.
-unsafe impl Send for EnableState {}
 
 /// One output of the chip.
 struct Ldo<'a, const IDX: usize> {
@@ -141,17 +137,15 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
         let mask = 1u8 << IDX;
         let mut st = data.state.lock();
         let was_off = st.active_mask == 0;
-        if was_off && !st.en_gpio.is_null() {
-            // SAFETY: `en_gpio` is valid while bound and `enable` runs in sleepable context.
-            unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 1) };
+        if was_off {
+            st.en_gpio.set_value_cansleep(true);
         }
 
         let before = match data.read(REG_ENABLE) {
             Ok(v) => v,
             Err(e) => {
-                if was_off && !st.en_gpio.is_null() {
-                    // SAFETY: rollback GPIO enable if I2C read fails.
-                    unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 0) };
+                if was_off {
+                    st.en_gpio.set_value_cansleep(false);
                 }
                 return Err(e);
             }
@@ -159,9 +153,8 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
         let ret = data.write(REG_ENABLE, before | mask);
         if ret.is_ok() {
             st.active_mask |= mask;
-        } else if was_off && !st.en_gpio.is_null() {
-            // SAFETY: rollback GPIO enable if I2C write fails.
-            unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 0) };
+        } else if was_off {
+            st.en_gpio.set_value_cansleep(false);
         }
         let after = data.read(REG_ENABLE).unwrap_or(0xff);
 
@@ -178,9 +171,8 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
         let ret = data.write(REG_ENABLE, before & !mask);
         if ret.is_ok() {
             st.active_mask &= !mask;
-            if st.active_mask == 0 && !st.en_gpio.is_null() {
-                // SAFETY: all four LDO outputs are disabled; deassert chip enable GPIO.
-                unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 0) };
+            if st.active_mask == 0 {
+                st.en_gpio.set_value_cansleep(false);
             }
         }
         let after = data.read(REG_ENABLE).unwrap_or(0xff);
@@ -272,15 +264,7 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
          */
         // Optional enable GPIO (`en-gpios`): assert when any LDO output is enabled and
         // deassert when all four outputs are disabled.
-        // SAFETY: `dev.as_raw()` is a valid bound `struct device *`.
-        let en_gpio = unsafe {
-            kernel::bindings::devm_gpiod_get_optional(
-                dev.as_raw(),
-                c"en".as_ptr(),
-                kernel::bindings::gpiod_flags_GPIOD_OUT_LOW,
-            )
-        };
-        let en_gpio = kernel::error::from_err_ptr(en_gpio)?;
+        let en_gpio = kernel::gpio::OptionalDesc::devm_get_out_low(dev, c"en")?;
 
         // Discharge off before anything is enabled, as the vendor's sequence does.
         client.smbus_io().try_write8(0x00, REG_DISCHARGE as usize)?;

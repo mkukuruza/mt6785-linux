@@ -22,6 +22,7 @@
  */
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -231,6 +232,27 @@ static int mtk_sh_map_ring(struct mtk_sh *sh, struct platform_device *pdev)
 	return 0;
 }
 
+static void mtk_sh_replay_calibration(struct mtk_sh *sh,
+				      const struct mtk_sh_sensor *s)
+{
+	char name[64];
+	u8 msg[MTK_SH_SET_CUST_LEN(MTK_SH_SET_CUST_MAX_WORDS)];
+	const struct firmware *fw;
+	int len;
+
+	snprintf(name, sizeof(name), "mediatek/rosemary/sensor-cali-%s.bin", s->name);
+	if (firmware_request_nowarn(&fw, name, sh->dev))
+		return;
+
+	len = mtk_sh_build_set_cust(msg, sizeof(msg), s->type, fw->data, fw->size);
+	if (len > 0)
+		mtk_sh_send(sh, msg, len, "SET_CUST_CALI");
+	else
+		dev_warn(sh->dev, "%s: invalid calibration blob (%zu bytes, %d)\n",
+			 name, fw->size, len);
+	release_firmware(fw);
+}
+
 static int mtk_sh_probe(struct platform_device *pdev)
 {
 	struct mtk_sh *sh;
@@ -272,6 +294,7 @@ static int mtk_sh_probe(struct platform_device *pdev)
 		ret = mtk_sh_set_config(sh, sh->sensors[i].type);
 		if (ret)
 			return ret;
+		mtk_sh_replay_calibration(sh, &sh->sensors[i]);
 	}
 
 	/*

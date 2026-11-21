@@ -523,58 +523,6 @@ static int mt8195_scp_clk_get(struct mtk_scp *scp)
 static unsigned int mt6785_handshake;
 module_param_named(handshake, mt6785_handshake, uint, 0644);
 MODULE_PARM_DESC(handshake, "value to write to GPR_CM4_A_REBOOT before releasing the SCP (0 = leave it alone)");
-
-/*
- * A list of register writes to make before the release, so one hypothesis can be tried in
- * twenty seconds instead of a build and a reboot:
- *
- *   echo 0x10006440:0x1,0x105c4004:0x6 > /sys/module/mtk_scp/parameters/ulposc_poke
- *   echo start > /sys/class/remoteproc/remoteproc0/state
- *
- * Each entry is AP physical address:value in hex, comma separated, and every write is logged
- * with its readback. The page containing the address is mapped on the spot and unmapped again,
- * so an address that does not map is reported and skipped rather than crashing the boot. It is
- * a test switch like handshake: empty (the default) writes nothing.
- */
-static char mt6785_poke[256];
-module_param_string(ulposc_poke, mt6785_poke, sizeof(mt6785_poke), 0644);
-MODULE_PARM_DESC(ulposc_poke, "addr:val[,addr:val...] written before the SCP release, hex, for one trial");
-
-static void mt6785_scp_apply_poke(struct mtk_scp *scp)
-{
-	char *p = mt6785_poke;
-
-	while (p && *p) {
-		char *end = strchr(p, ',');
-		unsigned long addr, val;
-		char *colon;
-		void *m;
-
-		if (end)
-			*end = '\0';
-		colon = strchr(p, ':');
-		if (colon)
-			*colon = '\0';
-		if (!colon || kstrtoul(p, 16, &addr) || kstrtoul(colon + 1, 16, &val)) {
-			dev_err(scp->dev, "ulposc_poke: '%s' is not addr:val in hex, skipped\n", p);
-			goto next;
-		}
-		m = memremap(addr & PAGE_MASK, PAGE_SIZE, MEMREMAP_WB);
-		if (!m) {
-			dev_err(scp->dev, "ulposc_poke: %#lx does not map, skipped\n", addr);
-			goto next;
-		}
-		dev_info(scp->dev, "ulposc_poke: %#lx: %#x -> %#lx, reads %#x\n",
-			 addr, readl(m + (addr & ~PAGE_MASK)), val,
-			 (writel(val, m + (addr & ~PAGE_MASK)),
-			  readl(m + (addr & ~PAGE_MASK))));
-		memunmap(m);
-next:
-		if (!end)
-			break;
-		p = end + 1;
-	}
-}
 /* the AP->SCP doorbell and a scratch word the loader polls (vendor scp_reg.h:19-24, :44) */
 #define MT6785_SCP_GIPC_IN		0x28
 #define MT6785_SCP_GENERAL_REG6		0x68
@@ -626,8 +574,6 @@ static void mt6785_scp_wait_probe(struct mtk_scp *scp);
 static void mt6785_scp_region_info_dump(struct mtk_scp *scp);
 static int mt6785_scp_clocks_on(struct mtk_scp *scp);
 static void mt6785_scp_mpu_probe(struct mtk_scp *scp);
-static void mt6785_scp_dram_probe(struct mtk_scp *scp);
-static void mt6785_scp_dram_probe_check(struct mtk_scp *scp, const char *when);
 static void mt6785_scp_clock_state(struct mtk_scp *scp, const char *when);
 static int mt6785_scp_subsys_reset(struct mtk_scp *scp);
 static int mt6785_scp_slp_prot_set(struct mtk_scp *scp);
@@ -1445,8 +1391,6 @@ static int scp_start(struct rproc *rproc)
 	 *
 	 * Nothing else in the driver writes this word before a normal release.
 	 */
-	mt6785_scp_apply_poke(scp);
-
 	if (mt6785_handshake) {
 		writel(mt6785_handshake, scp->cluster->reg_base + MT6785_SCP_GPR_CM4_A_REBOOT);
 		dev_info(scp->dev, "reboot handshake word set to %#x before the release (reads %#x), as the parameter asked\n",
@@ -1468,9 +1412,6 @@ static int scp_start(struct rproc *rproc)
 	 * scp_helper.c:617); a second clear on the ELF path is a no-op.
 	 */
 	mt6785_scp_slp_prot_clear(scp);
-
-	/* the loader's place is taken by the copy probe (NOTE 32), see its comment */
-	mt6785_scp_dram_probe(scp);
 
 	scp->data->scp_reset_deassert(scp);
 
@@ -1509,18 +1450,7 @@ static int scp_start(struct rproc *rproc)
 	 * words, so a series of samples says whether the transfer moves and where it stops. The
 	 * deltas sum to a second, which is short compared with the two seconds the ready IPI gets.
 	 */
-	{
-		static const unsigned int deltas_ms[] = { 1, 4, 15, 30, 50, 900 };
-		static const char * const when[] = { "1 ms", "5 ms", "20 ms", "50 ms", "100 ms", "1 s" };
-		unsigned int i;
-
-		mt6785_scp_dram_probe_check(scp, "at the release");
-		for (i = 0; i < ARRAY_SIZE(deltas_ms); i++) {
-			msleep(deltas_ms[i]);
-			mt6785_scp_dram_probe_check(scp, when[i]);
-		}
-		mt6785_scp_log_wdt_sleep(scp, "1 s after the release");
-	}
+	mt6785_scp_log_wdt_sleep(scp, "after the release");
 
 	/*
 	 * Nothing else reads the SCP's registers from here on: readiness is the ready IPI over
@@ -1595,7 +1525,6 @@ static int scp_start(struct rproc *rproc)
 		}
 
 		mt6785_scp_log_wdt_sleep(scp, "at the timeout");
-		mt6785_scp_dram_probe_check(scp, "at the timeout");
 		mt6785_scp_clock_state(scp, "at the timeout");
 		mt6785_scp_wait_probe(scp);
 		if (scp->data->scp_dump_regs)
@@ -2261,12 +2190,11 @@ static int scp_add_single_core(struct platform_device *pdev,
 	int ret;
 
 	scp = scp_rproc_init(pdev, scp_cluster, of_device_get_match_data(dev), -1);
+	if (IS_ERR(scp))
+		return PTR_ERR(scp);
 
 	mt6785_scp_map_windows(pdev, scp);
 	mt6785_scp_probe_lk_images(scp);
-
-	if (IS_ERR(scp))
-		return PTR_ERR(scp);
 
 	if (scp->data->scp_maybe_preloaded) {
 		/*
@@ -2943,22 +2871,23 @@ static void mt6785_scp_log_ring_probe(struct mtk_scp *scp, const char *when)
 	static const unsigned int ofs[] = { 0x0, 0x100000, 0x139200 };
 	unsigned int i;
 
+	if (!scp->lk_base)
+		return;
+
 	for (i = 0; i < ARRAY_SIZE(ofs); i++) {
 		unsigned int w, nz = 0;
 		u32 first[8];
-		void *m = memremap(MT6785_LK_REGION_PHYS + ofs[i], 0x100, MEMREMAP_WB);
 
-		if (!m)
+		if (ofs[i] + sizeof(first) > scp->lk_size)
 			continue;
 		for (w = 0; w < ARRAY_SIZE(first); w++) {
-			first[w] = readl(m + w * 4);
+			first[w] = readl(scp->lk_base + ofs[i] + w * 4);
 			if (first[w])
 				nz++;
 		}
 		dev_info(scp->dev, "%s: pool+%#x: %u of %zu words non-zero, first: %#x %#x %#x %#x %#x %#x %#x %#x\n",
 			 when, ofs[i], nz, ARRAY_SIZE(first), first[0], first[1], first[2],
 			 first[3], first[4], first[5], first[6], first[7]);
-		memunmap(m);
 	}
 }
 
@@ -3487,7 +3416,7 @@ static void mt6785_scp_map_windows(struct platform_device *pdev, struct mtk_scp 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "lk-images");
 	if (!res)
 		return;
-	scp->lk_base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	scp->lk_base = devm_ioremap_wc(&pdev->dev, res->start, resource_size(res));
 	if (!scp->lk_base)
 		return;
 	scp->lk_phys = res->start;
@@ -3806,102 +3735,6 @@ static void mt6785_scp_mpu_probe(struct mtk_scp *scp)
 	}
 
 	mt6785_scp_mpu_dump(scp, "after the MPU set");
-}
-
-/*
- * The loader's own job, done by hand, at the loader's own reset vector.
- *
- * h15 proved the core executes our code from the TCM, and h16 proved it reads DRAM at
- * 0x9fc00800 (`9fc00800 -> 0xb0180`, the same word the AP sees). So what is left of the loader
- * is its copy: the firmware's 0xbb800 bytes from 0x9fc00800 into the TCM at core 0x800, and then
- * the jump to 0x801 (the loader's own literals are exactly 0x800 for the destination). This
- * program does that itself, 56 bytes, and writes a progress word to TCM 0x610 so the AP can see
- * how far it got:
- *
- *   1 = about to copy      2 = copy finished      3 = about to jump to the firmware
- *
- *   1e0: ldr r5,[pc] -> 0x610 (progress), r7 -> 0x620 (word index), movs r3,#1, str
- *   1e6: ldr r0 -> 0x9fc00800, r1 -> 0x800, r2 -> 0x2ee00 words, r6 -> 0
- *   1f0: loop: ldr r3,[r0]; str r3,[r1]; adds r0,#4; adds r1,#4; adds r6,#1
- *   1fa:       lsls r3,r6,#24; bne skip; str r6,[r7]   (every 256 words the index is published)
- *   200: skip: subs r2,#1; bne loop
- *   204: movs r3,#2; str r3,[r5]   ldr r0 -> 0x801   movs r3,#3; str r3,[r5]; bx r0
- *
- * Hand-encoded Thumb16, no assembler: ldr rX,[pc] = 0x48xx|X, ldr rX,[rY] = 0x68|Y<<3|X,
- * str rX,[rY] = 0x60|Y<<3|X, movs rX,#imm = 0x20|X<<8|imm, adds rX,#4 = 0x30|X<<8|4,
- * subs rX,#1 = 0x38|X<<8|1, bne = 0xd1xx, bx = 0x4700|X.
- *
- * If the copy is what the real loader dies in, 0x610 stays at 1 and nothing else moves; if the
- * copy finishes and the jump is taken, the firmware is executing from TCM 0x800 and its own log
- * buffer becomes the next place to look (the post-mortem's DRAM text scan already covers it).
- *
- * Test scaffolding for one trial, not for upstream: it replaces the loader, so nothing the real
- * loader would do happens while it is in place, and deleting its two calls is the revert.
- */
-static const u8 mt6785_scp_probe_code[] = {
-	0x0b, 0x4d, 0x01, 0x23, 0x2b, 0x60, 0x0b, 0x4f, 0x00, 0x26, 0x0b, 0x48,
-	0x0b, 0x49, 0x0c, 0x4a, 0x03, 0x68, 0x0b, 0x60, 0x04, 0x30, 0x04, 0x31,
-	0x01, 0x36, 0x33, 0x06, 0x00, 0xd1, 0x3e, 0x60, 0x01, 0x3a, 0xf5, 0xd1,
-	0x02, 0x23, 0x2b, 0x60, 0x06, 0x48, 0x03, 0x23, 0x2b, 0x60, 0x00, 0x47,
-	0x10, 0x06, 0x00, 0x00, 0x20, 0x06, 0x00, 0x00, 0x00, 0x08, 0xc0, 0x9f,
-	0x00, 0x08, 0x00, 0x00, 0x00, 0xee, 0x02, 0x00, 0x01, 0x08, 0x00, 0x00,
-};
-
-#define MT6785_SCP_PROBE_PROGRESS	0x610
-/* the copy's word index, published every 256 words so the AP can watch the transfer move */
-#define MT6785_SCP_PROBE_INDEX		0x620
-#define MT6785_SCP_PROBE_COPY_STARTED	1
-#define MT6785_SCP_PROBE_COPY_DONE	2
-#define MT6785_SCP_PROBE_JUMPING	3
-/* where the copy lands, and the word it should hold: the first word of the firmware record */
-#define MT6785_SCP_PROBE_DEST	0x800
-
-static void mt6785_scp_dram_probe(struct mtk_scp *scp)
-{
-	u32 sp = readl(scp->sram_base);
-	u32 vec = readl(scp->sram_base + 4);
-
-	writel(0, scp->sram_base + MT6785_SCP_PROBE_PROGRESS);
-	writel(0, scp->sram_base + MT6785_SCP_PROBE_INDEX);
-	/* the destination is spelled out so a stale word from a previous boot cannot be mistaken
-	 * for a copy that happened
-	 */
-	writel(0, scp->sram_base + MT6785_SCP_PROBE_DEST);
-	memcpy_toio(scp->sram_base + MT6785_SCP_PROBE_OFS, mt6785_scp_probe_code,
-		    sizeof(mt6785_scp_probe_code));
-	wmb();
-
-	dev_info(scp->dev, "copy probe: %zu bytes at TCM %#x, vector table kept (SP %#x vector %#x), source %#x -> TCM %#x, %u words\n",
-		 sizeof(mt6785_scp_probe_code), MT6785_SCP_PROBE_OFS, sp, vec,
-		 MT6785_LK_REGION_PHYS + MT6785_LK_FIRMWARE_OFS, MT6785_SCP_PROBE_DEST,
-		 MT6785_SCP_FIRMWARE_TCM_MAX / 4);
-}
-
-static void mt6785_scp_dram_probe_check(struct mtk_scp *scp, const char *when)
-{
-	void __iomem *cfg = scp->cluster->reg_base;
-	void __iomem *clk = cfg + MT6785_SCP_CLK_BLOCK;
-	u32 progress = readl(scp->sram_base + MT6785_SCP_PROBE_PROGRESS);
-	u32 idx = readl(scp->sram_base + MT6785_SCP_PROBE_INDEX);
-	u32 dst = readl(scp->sram_base + MT6785_SCP_PROBE_DEST);
-	u32 src = readl(scp->lk_base + MT6785_LK_FIRMWARE_OFS);
-
-	dev_info(scp->dev, "copy probe %s: progress %u (%s), index %u words = %u bytes = source %#x, TCM %#x = %#x, the AP reads %#x there%s\n",
-		 when, progress,
-		 progress == MT6785_SCP_PROBE_JUMPING ? "jumped to the firmware" :
-		 progress == MT6785_SCP_PROBE_COPY_DONE ? "copy finished" :
-		 progress == MT6785_SCP_PROBE_COPY_STARTED ? "still copying (or died in the loop)" :
-		 "nothing",
-		 idx, idx * 4, MT6785_LK_REGION_PHYS + MT6785_LK_FIRMWARE_OFS + idx * 4,
-		 MT6785_SCP_PROBE_DEST, dst, src,
-		 dst && dst == src ? " (the copy is in the TCM)" : "");
-	if (progress == MT6785_SCP_PROBE_COPY_STARTED && !idx && !dst)
-		dev_info(scp->dev, "copy probe %s: the loop has not reached its first 256-word boundary\n",
-			 when);
-	dev_info(scp->dev, "copy probe %s: clk_sw %#x clk_en %#x ctrl24 %#x\n", when,
-		 readl(clk + MT6785_SCP_CLK_SW_SEL),
-		 readl(clk + MT6785_SCP_CLK_ENABLE),
-		 readl(clk + MT6785_SCP_CLK_CTRL_24));
 }
 
 static int mt6785_scp_clocks_on(struct mtk_scp *scp)

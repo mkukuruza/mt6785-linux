@@ -253,12 +253,43 @@ static void mtk_sh_test_planted_wrong_scale(struct kunit *test)
 	KUNIT_EXPECT_NE(test, val2, 100);
 }
 
+static void mtk_sh_set_cust_frame_test(struct kunit *test)
+{
+	u8 buf[64];
+	u32 cal[3] = { 0x11223344u, 0x55667788u, 0x99aabbccu };
+	int len;
+
+	len = mtk_sh_build_set_cust(buf, sizeof(buf), MTK_SH_TYPE_ACCEL,
+				    cal, sizeof(cal));
+	KUNIT_ASSERT_EQ(test, len, MTK_SH_SET_CUST_LEN(3));
+	KUNIT_EXPECT_EQ(test, buf[0], MTK_SH_TYPE_ACCEL);
+	KUNIT_EXPECT_EQ(test, buf[1], MTK_SH_ACTION_SET_CUST);
+	KUNIT_EXPECT_EQ(test, buf[4], MTK_SH_CUST_SET_CALI);
+	KUNIT_EXPECT_EQ(test, buf[8], 0x44);
+	KUNIT_EXPECT_EQ(test, buf[11], 0x11);
+
+	/* Reject overflow, short buffer, and unaligned payload lengths */
+	KUNIT_EXPECT_EQ(test,
+			mtk_sh_build_set_cust(buf, sizeof(buf), MTK_SH_TYPE_ACCEL,
+					      cal, MTK_SH_SET_CUST_MAX_BYTES + 4),
+			-E2BIG);
+	KUNIT_EXPECT_EQ(test,
+			mtk_sh_build_set_cust(buf, 12, MTK_SH_TYPE_ACCEL,
+					      cal, sizeof(cal)),
+			-ENOSPC);
+	KUNIT_EXPECT_EQ(test,
+			mtk_sh_build_set_cust(buf, sizeof(buf), MTK_SH_TYPE_ACCEL,
+					      cal, 3),
+			-EINVAL);
+}
+
 static struct kunit_case mtk_sh_test_cases[] = {
 	KUNIT_CASE(mtk_sh_test_scales),
 	KUNIT_CASE(mtk_sh_test_planted_wrong_scale),
 	KUNIT_CASE(mtk_sh_test_config_cmd_layout),
 	KUNIT_CASE(mtk_sh_test_action_messages_layout),
 	KUNIT_CASE(mtk_sh_test_planted_wrong_layout),
+	KUNIT_CASE(mtk_sh_set_cust_frame_test),
 	KUNIT_CASE(mtk_sh_test_frame_size),
 	KUNIT_CASE(mtk_sh_test_ring_valid),
 	KUNIT_CASE(mtk_sh_test_frames_in_order),

@@ -124,3 +124,22 @@ int mtk_sh_encode_set_cust(u8 *buf, size_t size, u8 sensor_type,
 
 	return len;
 }
+
+int mtk_sh_build_set_cust(u8 *buf, size_t size, u8 sensor_type,
+			  const void *calib, size_t calib_len)
+{
+	u32 words[MTK_SH_SET_CUST_MAX_WORDS];
+	size_t nwords, i;
+
+	if (!calib || !calib_len || (calib_len % 4) != 0)
+		return -EINVAL;
+	if (calib_len > MTK_SH_SET_CUST_MAX_BYTES)
+		return -E2BIG;
+
+	nwords = calib_len / 4;
+	for (i = 0; i < nwords; i++)
+		words[i] = get_unaligned_le32((const u8 *)calib + 4 * i);
+
+	return mtk_sh_encode_set_cust(buf, size, sensor_type,
+				      MTK_SH_CUST_SET_CALI, words, nwords);
+}

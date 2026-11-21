@@ -96,7 +96,9 @@ struct mtk_sh_config_cmd {
  * CUST_ACTION_* value in data[0], so mtk_sh_encode_set_cust() writes @cust there
  * and @data after it.
  */
-#define MTK_SH_SET_CUST_LEN(n)	(8 + 4 * (n))
+#define MTK_SH_SET_CUST_LEN(n)		(8 + 4 * (n))
+#define MTK_SH_SET_CUST_MAX_WORDS	12
+#define MTK_SH_SET_CUST_MAX_BYTES	(MTK_SH_SET_CUST_MAX_WORDS * 4)
 
 int mtk_sh_encode_config_cmd(u8 *buf, size_t size, u8 sensor_type, u8 cmd,
 			     u32 rate, u64 latency, u16 flags);
@@ -109,5 +111,7 @@ int mtk_sh_encode_set_config(u8 *buf, size_t size, u8 sensor_type, u32 base,
 int mtk_sh_encode_set_cust(u8 *buf, size_t size, u8 sensor_type,
 			   enum mtk_sh_cust_action cust,
 			   const u32 *data, size_t words);
+int mtk_sh_build_set_cust(u8 *buf, size_t size, u8 sensor_type,
+			  const void *calib, size_t calib_len);
 
 #endif /* __MTK_SENSORHUB_MSG_H */

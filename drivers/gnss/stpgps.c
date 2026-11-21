@@ -785,18 +785,18 @@ static int gps_emi_mmap(struct file *file, struct vm_area_struct *vma)
 	unsigned long size = vma->vm_end - vma->vm_start;
 	int err;
 
-	if (size > gps->emi_size)
+	if (vma->vm_pgoff != 0 || size == 0 || size > gps->emi_size)
 		return -EINVAL;
 
 	/*
-	 * Real carveout memory, mapped straight to userspace: the MNL daemon
-	 * writes the DSP image here and the conn MCU fetches it over EMI, so a
-	 * private buffer would look right and never reach the chip.
+	 * Real carveout memory, mapped straight to userspace with write-combine
+	 * attributes matching the kernel ioremap_wc() mapping so ARM64 memory
+	 * attributes stay coherent across kernel and MNL daemon accesses.
 	 */
 	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
 	err = remap_pfn_range(vma, vma->vm_start,
 			      gps->emi_phys >> PAGE_SHIFT, size,
-			      vma->vm_page_prot);
+			      pgprot_writecombine(vma->vm_page_prot));
 	if (err)
 		return err;
 
@@ -967,7 +967,7 @@ static int stpgps_probe(struct platform_device *pdev)
 		 * not in the linear map and the vendor maps it the same way
 		 * (ioremap() in mtk_wcn_consys_gps_emi_init()).
 		 */
-		gps->emi_buf = ioremap(gps->emi_phys, gps->emi_size);
+		gps->emi_buf = ioremap_wc(gps->emi_phys, gps->emi_size);
 		if (!gps->emi_buf) {
 			dev_err(&pdev->dev, "cannot map the GPS EMI window\n");
 			return -ENOMEM;
@@ -979,8 +979,10 @@ static int stpgps_probe(struct platform_device *pdev)
 	 * this probe, so a failed probe cannot leave a wakeup source behind.
 	 */
 	gps->ws = wakeup_source_register(&pdev->dev, "stpgps");
-	if (!gps->ws)
+	if (!gps->ws) {
+		iounmap(gps->emi_buf);
 		return -ENOMEM;
+	}
 
 	gps->gps_misc.minor = MISC_DYNAMIC_MINOR;
 	gps->gps_misc.name = STPGPS_DEV_NAME;

@@ -36,6 +36,7 @@
 *                    E X T E R N A L   R E F E R E N C E S
 ********************************************************************************
 */
+#include <linux/mutex.h>
 #include <linux/pm_runtime.h>
 
 #include "osal_typedef.h"
@@ -88,6 +89,7 @@ UINT8 __iomem *pEmibaseaddr;
 P_WMT_CONSYS_IC_OPS wmt_consys_ic_ops;
 
 struct platform_device *g_pdev;
+static DEFINE_MUTEX(conn_pm_lock);
 /* the probe-time runtime-PM reference on the conn domain, until the first power-on (see probe) */
 static bool g_conn_boot_ref;
 /*
@@ -491,9 +493,11 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
 	 * this reference is handed to the first mtk_wcn_consys_hw_pwr_on() and
 	 * from then on the pwr_on/pwr_off pair owns the domain as before.
 	 */
+	mutex_lock(&conn_pm_lock);
 	pm_runtime_get_noresume(&pdev->dev);
 	g_conn_boot_ref = true;
 	pm_runtime_enable(&pdev->dev);
+	mutex_unlock(&conn_pm_lock);
 
 	atomic_set(&g_probe_called, 1);
 
@@ -520,17 +524,19 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
  */
 static void mtk_wmt_shutdown(struct platform_device *pdev)
 {
+	bool boot_ref, ref_held;
+
 	WMT_PLAT_PR_INFO("CONSYS shutdown: powering the conn block off for hand-over\n");
 
-	/*
-	 * Only if this driver ever powered it on: the runtime-PM reference is taken in
-	 * mtk_wcn_consys_hw_pwr_on() and dropped in mtk_wcn_consys_hw_pwr_off(), so a
-	 * powered block shows as an active device here.
-	 */
-	if (g_conn_boot_ref) {
+	mutex_lock(&conn_pm_lock);
+	boot_ref = g_conn_boot_ref;
+	ref_held = g_conn_ref_held;
+	mutex_unlock(&conn_pm_lock);
+
+	if (boot_ref) {
 		/* never powered on by this driver: the block is as the loader left it */
 		WMT_PLAT_PR_INFO("CONSYS shutdown: never powered on here, left as the loader left it\n");
-	} else if (pm_runtime_active(&pdev->dev)) {
+	} else if (ref_held) {
 		INT32 co_clock = mtk_wcn_consys_co_clock_type();
 
 		/* The same value the WMT layer passes on a normal power-off
@@ -550,15 +556,17 @@ static void mtk_wmt_shutdown(struct platform_device *pdev)
 /* 4.14->6.11: platform_driver.remove callback now returns void. */
 static void mtk_wmt_remove(struct platform_device *pdev)
 {
-	pm_runtime_disable(&pdev->dev);
+	mutex_lock(&conn_pm_lock);
 	if (g_conn_boot_ref) {
 		g_conn_boot_ref = false;
-		pm_runtime_put_noidle(&pdev->dev);
+		pm_runtime_put_sync(&pdev->dev);
 	}
 	if (g_conn_ref_held) {
 		g_conn_ref_held = false;
-		pm_runtime_put_noidle(&pdev->dev);
+		pm_runtime_put_sync(&pdev->dev);
 	}
+	pm_runtime_disable(&pdev->dev);
+	mutex_unlock(&conn_pm_lock);
 
 #ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 	if (wmt_consys_ic_ops->consys_ic_dedicated_log_path_deinit)
@@ -1002,6 +1010,7 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
 	 * (vendor mt6785.c:596) and is what makes every power-on a cold start
 	 * once the matching put in pwr_off() has let genpd cut the domain.
 	 */
+	mutex_lock(&conn_pm_lock);
 	if (g_pdev && g_conn_boot_ref) {
 		/* the probe-time reference becomes this power-on's (see probe) */
 		g_conn_boot_ref = false;
@@ -1010,11 +1019,13 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
 		INT32 rpm = pm_runtime_resume_and_get(&g_pdev->dev);
 
 		if (rpm) {
+			mutex_unlock(&conn_pm_lock);
 			WMT_PLAT_PR_ERR("conn domain resume failed (%d)\n", rpm);
 			return rpm;
 		}
 		g_conn_ref_held = true;
 	}
+	mutex_unlock(&conn_pm_lock);
 
 	iRet += mtk_wcn_consys_hw_reg_ctrl(1, co_clock_type);
 	iRet += mtk_wcn_consys_hw_gpio_ctrl(1);
@@ -1033,10 +1044,12 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
 		 * failing power-on would leak a reference and keep CONN_TOP on
 		 * for the rest of the boot.
 		 */
+		mutex_lock(&conn_pm_lock);
 		if (g_pdev && g_conn_ref_held) {
 			pm_runtime_put_sync(&g_pdev->dev);
 			g_conn_ref_held = false;
 		}
+		mutex_unlock(&conn_pm_lock);
 	}
 
 	WMT_PLAT_PR_DBG("CONSYS-HW-PWR-ON, finish(%d)\n", iRet);
@@ -1081,10 +1094,12 @@ INT32 mtk_wcn_consys_hw_pwr_off(UINT32 co_clock_type)
 	 * (vendor mt6785.c:765). put_sync() rather than put() so the domain is
 	 * down before the caller returns and a following power-on starts cold.
 	 */
+	mutex_lock(&conn_pm_lock);
 	if (g_pdev && g_conn_ref_held) {
 		pm_runtime_put_sync(&g_pdev->dev);
 		g_conn_ref_held = false;
 	}
+	mutex_unlock(&conn_pm_lock);
 
 	WMT_PLAT_PR_DBG("CONSYS-HW-PWR-OFF, finish(%d)\n", iRet);
 	return iRet;
@@ -1094,7 +1109,11 @@ INT32 mtk_wcn_consys_hw_rst(UINT32 co_clock_type)
 {
 	INT32 iRet = 0;
 
-	WMT_PLAT_PR_DBG("CONSYS-HW, hw_rst start, eirq should be disabled before this step\n");
+	WMT_PLAT_PR_DBG("CONSYS-HW, hw_rst start, disarming BGF eirq before power cycle\n");
+
+	/* Disarm BGF wake IRQ before toggling CONN_TOP power so no stale wake
+	 * interrupts fire across the reset window (idempotent via g_bgf_irq_enabled). */
+	wmt_plat_eirq_ctrl(PIN_BGF_EINT, PIN_STA_EINT_DIS);
 
 	mtk_consys_set_chip_reset_status(1);
 
@@ -1112,17 +1131,7 @@ INT32 mtk_wcn_consys_hw_rst(UINT32 co_clock_type)
 	/*1. do whole hw power off flow */
 	iRet += mtk_wcn_consys_hw_reg_ctrl(0, co_clock_type);
 
-	/*
-	 * Cycle the conn domain, as the vendor's reset does: there reg_ctrl(0)
-	 * and reg_ctrl(1) disable and enable <&scpsys SCP_SYS_CONN> (vendor
-	 * mt6785.c:765, :596), so a reset is a cold start of CONN_TOP. In this
-	 * port that clock is the MT6785_POWER_DOMAIN_CONN genpd, owned by
-	 * pwr_on()/pwr_off() through runtime PM, and reg_ctrl() no longer
-	 * touches it. Without the cycle the reset restarts the connector MCU
-	 * on a live domain, and the MCU never answers the handshake
-	 * (0x18002600 = 0x4fd0): every whole-chip reset retry fails until
-	 * Wi-Fi is switched off.
-	 */
+	mutex_lock(&conn_pm_lock);
 	if (g_pdev) {
 		INT32 rpm;
 
@@ -1137,6 +1146,10 @@ INT32 mtk_wcn_consys_hw_rst(UINT32 co_clock_type)
 		}
 		rpm = pm_runtime_resume_and_get(&g_pdev->dev);
 		if (rpm) {
+			mutex_unlock(&conn_pm_lock);
+			/* clear PDMA hold even if CONN_TOP resume fails */
+			if (wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high)
+				wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high(0);
 			/* no conn domain: its registers must not be touched */
 			WMT_PLAT_PR_ERR("conn domain resume failed in reset (%d)\n", rpm);
 			mtk_consys_set_chip_reset_status(0);
@@ -1144,6 +1157,7 @@ INT32 mtk_wcn_consys_hw_rst(UINT32 co_clock_type)
 		}
 		g_conn_ref_held = true;
 	}
+	mutex_unlock(&conn_pm_lock);
 
 	/* Write Wi-Fi calibration data back to EMI */
 	mtk_wcn_soc_restore_wifi_cal_result();

@@ -30,8 +30,9 @@
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
-#include <linux/semaphore.h>
+#include <linux/mutex.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <linux/printk.h>
 
 #include "osal_typedef.h"
@@ -47,53 +48,95 @@ enum ENUM_RESET_STATUS {
 	RESET_SUCCESS
 };
 
-static DEFINE_SEMAPHORE(wr_mtx, 1);
-static int powered;
+enum wmt_wifi_state {
+	WIFI_OFF = 0,
+	WIFI_STARTING,
+	WIFI_ON,
+	WIFI_STOPPING,
+	WIFI_RESETTING,
+};
+
+/*
+ * state_lock protects only short in-memory state transitions; it is NEVER held
+ * across mtk_wcn_wmt_func_on/off() so whole-chip reset callbacks cannot AB-BA
+ * deadlock against an in-flight /dev/wmtWifi write.
+ */
+static DEFINE_MUTEX(state_lock);
+static enum wmt_wifi_state wifi_state = WIFI_OFF;
+static bool restore_after_reset;
 static u32 driver_loaded;
+
+static void wmt_wifi_reset_restore_fn(struct work_struct *work)
+{
+	MTK_WCN_BOOL ok;
+
+	pr_warn("[wmtWifi] whole chip reset end, turning Wi-Fi on again\n");
+	ok = mtk_wcn_wmt_func_on(WMTDRV_TYPE_WIFI);
+
+	mutex_lock(&state_lock);
+	if (wifi_state == WIFI_STARTING) {
+		if (ok == MTK_WCN_BOOL_FALSE) {
+			pr_err("[wmtWifi] func_on(WIFI) after the reset failed\n");
+			wifi_state = WIFI_OFF;
+		} else {
+			wifi_state = WIFI_ON;
+			pr_info("[wmtWifi] WIFI function ON after the reset\n");
+		}
+	}
+	mutex_unlock(&state_lock);
+}
+
+static DECLARE_WORK(reset_restore_work, wmt_wifi_reset_restore_fn);
 
 void update_driver_loaded_status(u8 loaded)
 {
 	pr_info("[wmtWifi] driver loaded status: %u\n", loaded);
+	mutex_lock(&state_lock);
 	driver_loaded = loaded;
+	mutex_unlock(&state_lock);
 }
 EXPORT_SYMBOL(update_driver_loaded_status);
 
-/* WMTRSTMSG_RESET_START (gen4m glResetCallback): hold off on/off writes. */
+/* WMTRSTMSG_RESET_START (gen4m glResetCallback): record state without blocking on func_on. */
 int wifi_reset_start(void)
 {
-	down(&wr_mtx);
+	mutex_lock(&state_lock);
+	restore_after_reset = (wifi_state == WIFI_ON || wifi_state == WIFI_STARTING);
+	wifi_state = WIFI_RESETTING;
 	pr_info("[wmtWifi] whole chip reset start, Wi-Fi was %s\n",
-		powered ? "on" : "off");
+		restore_after_reset ? "on" : "off");
+	mutex_unlock(&state_lock);
 	return 0;
 }
 EXPORT_SYMBOL(wifi_reset_start);
 
-/* RESET_END / RESET_END_FAIL (gen4m mtk_wifi_reset work): restore Wi-Fi. */
+/* RESET_END / RESET_END_FAIL (gen4m mtk_wifi_reset work): schedule async Wi-Fi restore. */
 int wifi_reset_end(enum ENUM_RESET_STATUS status)
 {
-	int ret = 0;
+	bool do_restore = false;
 
-	if (status == RESET_SUCCESS && powered == 1) {
-		pr_warn("[wmtWifi] whole chip reset end, turning Wi-Fi on again\n");
-		if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_WIFI) == MTK_WCN_BOOL_FALSE) {
-			pr_err("[wmtWifi] func_on(WIFI) after the reset failed\n");
-			ret = -1;
-		} else {
-			pr_info("[wmtWifi] WIFI function ON after the reset\n");
-		}
-	} else if (status != RESET_SUCCESS) {
-		/* as the vendor: a failed reset does not bring Wi-Fi back */
-		pr_err("[wmtWifi] whole chip reset failed, Wi-Fi stays off\n");
+	mutex_lock(&state_lock);
+	if (status == RESET_SUCCESS && restore_after_reset) {
+		wifi_state = WIFI_STARTING;
+		do_restore = true;
+	} else {
+		if (status != RESET_SUCCESS)
+			pr_err("[wmtWifi] whole chip reset failed, Wi-Fi stays off\n");
+		wifi_state = WIFI_OFF;
 	}
-	up(&wr_mtx);
-	return ret;
+	restore_after_reset = false;
+	mutex_unlock(&state_lock);
+
+	if (do_restore)
+		schedule_work(&reset_restore_work);
+	return 0;
 }
 EXPORT_SYMBOL(wifi_reset_end);
 
 static ssize_t wmt_wifi_trigger_write(struct file *filp, const char __user *buf,
 				      size_t count, loff_t *ppos)
 {
-	ssize_t ret = -EIO;
+	MTK_WCN_BOOL ok;
 	char c = 0;
 
 	if (count == 0)
@@ -101,44 +144,78 @@ static ssize_t wmt_wifi_trigger_write(struct file *filp, const char __user *buf,
 	if (get_user(c, buf))
 		return -EFAULT;
 
-	down(&wr_mtx);
 	if (c == '1' || c == 1) {
-		if (powered == 1 && driver_loaded == 0) {
+		mutex_lock(&state_lock);
+		if (wifi_state == WIFI_ON && driver_loaded == 0) {
 			pr_info("[wmtWifi] Wi-Fi was turned off under the node, resetting its state\n");
-			powered = 0;
+			wifi_state = WIFI_OFF;
 		}
-		if (powered == 1) {
-			ret = count;
-			goto out;
+		if (wifi_state == WIFI_ON) {
+			mutex_unlock(&state_lock);
+			return count;
 		}
+		if (wifi_state == WIFI_RESETTING || wifi_state == WIFI_STARTING ||
+		    wifi_state == WIFI_STOPPING) {
+			mutex_unlock(&state_lock);
+			return -EBUSY;
+		}
+		wifi_state = WIFI_STARTING;
+		mutex_unlock(&state_lock);
+
 		/* register BTIF as the STP transport first (else stp_init has no
 		 * hif info); idempotent after the first call. */
 		wmt_dev_set_hif_btif();
-		if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_WIFI) == MTK_WCN_BOOL_FALSE) {
+		ok = mtk_wcn_wmt_func_on(WMTDRV_TYPE_WIFI);
+
+		mutex_lock(&state_lock);
+		if (ok == MTK_WCN_BOOL_FALSE) {
+			if (wifi_state == WIFI_STARTING)
+				wifi_state = WIFI_OFF;
+			mutex_unlock(&state_lock);
 			pr_err("[wmtWifi] func_on(WIFI) failed\n");
-			goto out;
+			return -EIO;
 		}
-		powered = 1;
-		ret = count;
+		if (wifi_state == WIFI_STARTING)
+			wifi_state = WIFI_ON;
+		mutex_unlock(&state_lock);
+
 		pr_info("[wmtWifi] WIFI function ON\n");
-	} else if (c == '0' || c == 0) {
-		if (powered == 0) {
-			ret = count;
-			goto out;
-		}
-		if (mtk_wcn_wmt_func_off(WMTDRV_TYPE_WIFI) == MTK_WCN_BOOL_FALSE) {
-			pr_err("[wmtWifi] func_off(WIFI) failed\n");
-			goto out;
-		}
-		powered = 0;
-		ret = count;
-		pr_info("[wmtWifi] WIFI function OFF\n");
-	} else {
-		ret = -EINVAL;
+		return count;
 	}
-out:
-	up(&wr_mtx);
-	return ret;
+
+	if (c == '0' || c == 0) {
+		mutex_lock(&state_lock);
+		if (wifi_state == WIFI_OFF) {
+			mutex_unlock(&state_lock);
+			return count;
+		}
+		if (wifi_state == WIFI_RESETTING || wifi_state == WIFI_STARTING ||
+		    wifi_state == WIFI_STOPPING) {
+			mutex_unlock(&state_lock);
+			return -EBUSY;
+		}
+		wifi_state = WIFI_STOPPING;
+		mutex_unlock(&state_lock);
+
+		ok = mtk_wcn_wmt_func_off(WMTDRV_TYPE_WIFI);
+
+		mutex_lock(&state_lock);
+		if (ok == MTK_WCN_BOOL_FALSE) {
+			if (wifi_state == WIFI_STOPPING)
+				wifi_state = WIFI_ON;
+			mutex_unlock(&state_lock);
+			pr_err("[wmtWifi] func_off(WIFI) failed\n");
+			return -EIO;
+		}
+		if (wifi_state == WIFI_STOPPING)
+			wifi_state = WIFI_OFF;
+		mutex_unlock(&state_lock);
+
+		pr_info("[wmtWifi] WIFI function OFF\n");
+		return count;
+	}
+
+	return -EINVAL;
 }
 
 static const struct file_operations wmt_wifi_trigger_fops = {
@@ -167,5 +244,6 @@ int wmt_wifi_trigger_init(void)
 
 void wmt_wifi_trigger_exit(void)
 {
+	cancel_work_sync(&reset_restore_work);
 	misc_deregister(&wmt_wifi_trigger_dev);
 }

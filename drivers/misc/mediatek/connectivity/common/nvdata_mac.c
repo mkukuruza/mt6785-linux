@@ -21,13 +21,14 @@
  *                         (2048 bytes, gen4m/include/CFG_Wifi_File.h, whose
  *                         own compile-time asserts pin it) plus two trailing
  *                         bytes the nvram layer keeps. Two u16 version words
- *                         open the struct, so aucMacAddress[6] is at byte 4.
- *                         This phone's copy holds xx:xx:xx:xx:xx:xx.
- *   APCFG/APRDEB/BT_Addr  440 bytes of file, and it begins with the BD_ADDR:
- *                         xx:xx:xx:xx:xx:xx - the Wi-Fi address minus one, the
- *                         way the factory writes the pair. Byte 12 is where the
- *                         h5 guess read, and it holds xx:xx:xx:xx:xx:xx, a
- *                         multicast address no radio may adopt.
+ *                         open the struct, so aucMacAddress[6] is at byte 4
+ *                         (example: 02:00:00:00:00:01).
+ *   APCFG/APRDEB/BT_Addr  440 bytes of file, and it begins with the BD_ADDR
+ *                         (example: 02:00:00:00:00:00) - the Wi-Fi address
+ *                         minus one, the way the factory writes the pair.
+ *                         Byte 12 is where the h5 guess read, and it holds
+ *                         xx:xx:xx:xx:xx:xx, a multicast address no radio may
+ *                         adopt.
  *
  * So, in order of what wins:
  *
@@ -125,7 +126,8 @@ EXPORT_SYMBOL_GPL(mtk_nvdata_get_bt_addr);
  * silent: read at byte 12, this phone's BT_Addr record yields xx:xx:xx:xx:xx:xx,
  * whose odd first octet is the multicast bit, and the controller took it as the
  * BD_ADDR until this check existed (lead note 22). Read where the record really
- * keeps it, the same file yields xx:xx:xx:xx:xx:xx and passes.
+ * keeps it, the same file yields a valid unicast address (e.g. 02:00:00:00:00:00)
+ * and passes.
  */
 static bool nvdata_addr_is_valid(const u8 *addr)
 {
@@ -226,7 +228,7 @@ static int nvdata_load_record(const char *name, unsigned int offset,
 		goto out;
 	}
 
-	pr_info("nvdata: %s gives %pM (byte %u)\n", name, addr, offset);
+	pr_info("nvdata: loaded valid address from %s (byte %u)\n", name, offset);
 
 out:
 	release_firmware(fw);
@@ -308,8 +310,8 @@ static bool nvdata_derive(const char *role, u8 addr[ETH_ALEN])
 	memcpy(addr, digest, ETH_ALEN);
 	addr[0] = (addr[0] & 0xfc) | 0x02;
 
-	pr_info("nvdata: no factory %s address, using the stable one derived from the device serial: %pM\n",
-		role, addr);
+	pr_info("nvdata: no factory %s address, using stable locally-administered address derived from device serial\n",
+		role);
 
 	return true;
 }

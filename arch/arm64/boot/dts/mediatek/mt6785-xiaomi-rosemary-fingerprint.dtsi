@@ -57,6 +57,7 @@
  * and exited (stock dmesg). Describing it would only invite a probe that fights for the same pins.
  */
 &spi0 {
+	mediatek,pad-select = <0>;
 	status = "okay";
 
 	fingerprint@0 {

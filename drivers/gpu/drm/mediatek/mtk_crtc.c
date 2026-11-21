@@ -392,14 +392,18 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 
 	/*
 	 * Quiesce any active bootloader display pipeline in strict order
-	 * (MUTEX -> OVL -> RDMA -> ... -> DSI) once before DRM connects and
+	 * (MUTEX -> OVL -> RDMA -> ... before DSI) once before DRM connects and
 	 * reprograms the path, preventing torn scanout or wedged OVL engines
-	 * on cold-boot handover.
+	 * on cold-boot handover. Skip MTK_DSI because mtk_dsi_ddp_stop()
+	 * decrements dsi->refcount (which is still 0 prior to DRM poweron).
 	 */
 	if (!mtk_crtc->boot_quiesced) {
 		mtk_mutex_disable(mtk_crtc->mutex);
-		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+			if (mtk_ddp_comp_get_type(mtk_crtc->ddp_comp[i]->id) == MTK_DSI)
+				continue;
 			mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+		}
 		mtk_crtc->boot_quiesced = true;
 	}
 

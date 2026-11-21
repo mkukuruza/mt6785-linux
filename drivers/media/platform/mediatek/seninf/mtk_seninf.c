@@ -130,7 +130,7 @@ module_param(mipi_sel_force, int, 0644);
  * switch at that sensor's level - the one combination no trial has run yet. On by default here because
  * the question it answers (is any sensor on this port alive?) blocks everything else.
  */
-static bool probe_sensors = true;
+static bool probe_sensors = false;
 module_param(probe_sensors, bool, 0644);
 MODULE_PARM_DESC(probe_sensors,
 		 "if a stream sees no packet after 500 ms, start the other sensor on this receiver once");
@@ -545,7 +545,7 @@ static void mtk_seninf_pin_state(struct mtk_seninf *seninf, const char *when)
 	unsigned int i;
 
 	if (!seninf->pio) {
-		dev_warn(seninf->dev, "CAMGATES %s: the pin controller window is unmapped\n", when);
+		dev_dbg(seninf->dev, "CAMGATES %s: the pin controller window is unmapped\n", when);
 		return;
 	}
 
@@ -558,11 +558,11 @@ static void mtk_seninf_pin_state(struct mtk_seninf *seninf, const char *when)
 		u32 din = readl(seninf->pio + 0x200 + bank);
 		u32 mode = readl(seninf->pio + 0x300 + bank);
 
-		dev_info(seninf->dev,
-			 "CAMGATES %s pin %u: mode %u %s dout %u din %u\n", when, p,
-			 (mode >> (bit * 4)) & 0xf,
-			 ((dir >> bit) & 1) ? "in" : "out",
-			 (dout >> bit) & 1, (din >> bit) & 1);
+		dev_dbg(seninf->dev,
+			"CAMGATES %s pin %u: mode %u %s dout %u din %u\n", when, p,
+			(mode >> (bit * 4)) & 0xf,
+			((dir >> bit) & 1) ? "in" : "out",
+			(dout >> bit) & 1, (din >> bit) & 1);
 	}
 }
 
@@ -1268,15 +1268,15 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 			writel(readl(i2c + 0x0d00) | 0x1, i2c + 0x0d00);
 			writel(0x002b0000, i2c + 0x0d04);
 		}
-		dev_info(seninf->dev, "topmux: 0x0008 0x%08x (mux n <- receiver n), five muxes enabled\n",
-			 readl(seninf->base + 0x0008));
+		dev_dbg(seninf->dev, "topmux: 0x0008 0x%08x (mux n <- receiver n), five muxes enabled\n",
+			readl(seninf->base + 0x0008));
 	}
-	dev_info(seninf->dev, "CAMGATES gates=%d topmux_all=%d csi2_enable=%d rx_index=%d\n",
-		 gates, topmux_all, csi2_enable, rx_index);
+	dev_dbg(seninf->dev, "CAMGATES gates=%d topmux_all=%d csi2_enable=%d rx_index=%d\n",
+		gates, topmux_all, csi2_enable, rx_index);
 	if (gates) {
 		/* The pins first, so this line cannot be lost to a failed window map. */
-		dev_info(seninf->dev,
-			 "CAMGATES windows: topck %s infra %s pio %s, mipi-sel gpiolib dir/val %d/%d\n",
+		dev_dbg(seninf->dev,
+			"CAMGATES windows: topck %s infra %s pio %s, mipi-sel gpiolib dir/val %d/%d\n",
 			 seninf->topck ? "mapped" : "UNMAPPED",
 			 seninf->infra ? "mapped" : "UNMAPPED",
 			 seninf->pio ? "mapped" : "UNMAPPED",

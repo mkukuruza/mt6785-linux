@@ -65,6 +65,7 @@
 #include "err.c"
 #include "fs.c"
 #include "fwctl.c"
+#include "gpio.c"
 #include "gpu.c"
 #include "interrupt.c"
 #include "io.c"

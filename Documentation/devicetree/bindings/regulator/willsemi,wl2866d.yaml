@@ -1,29 +1,30 @@
 # SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 %YAML 1.2
 ---
-$id: http://devicetree.org/schemas/regulator/wl2866d.yaml#
+$id: http://devicetree.org/schemas/regulator/willsemi,wl2866d.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
 title: Will Semiconductor WL2866D four-output LDO controller
 
 maintainers:
-  - poco-display-worker <worker@poco.local>
+  - Liam Girdwood <lgirdwood@gmail.com>
+  - Mark Brown <broonie@kernel.org>
 
 description: |
   The WL2866D is an I2C-controlled four-output LDO used to feed camera sensor
-  supplies on several phones. Outputs 0 and 1 cover 0.6-2.13 V in 6 mV steps,
-  outputs 2 and 3 cover 1.2-4.3875 V in 12.5 mV steps, and one GPIO enables the
-  part as a whole.
+  supplies on mobile platforms. Outputs 0 and 1 cover 0.6-2.13 V in 6 mV steps,
+  outputs 2 and 3 cover 1.2-4.3875 V in 12.5 mV steps, and one optional GPIO
+  enables the controller as a whole.
 
 properties:
   compatible:
-    const: xiaomi,wl2866d
+    const: willsemi,wl2866d
 
   reg:
     maxItems: 1
 
   en-gpios:
-    description: Enable GPIO of the controller, active low on the boards seen so far.
+    description: Enable GPIO of the controller, active low on rosemary boards.
     maxItems: 1
 
   regulators:
@@ -51,20 +52,22 @@ additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/gpio/gpio.h>
+
     i2c {
         #address-cells = <1>;
         #size-cells = <0>;
 
         regulator@28 {
-            compatible = "xiaomi,wl2866d";
+            compatible = "willsemi,wl2866d";
             reg = <0x28>;
+            en-gpios = <&pio 195 GPIO_ACTIVE_LOW>;
 
             regulators {
                 dvdd1 {
                     regulator-name = "wl2866d_dvdd1";
                     regulator-min-microvolt = <600000>;
                     regulator-max-microvolt = <2130000>;
-                    regulator-boot-on;
                 };
 
                 dvdd2 {

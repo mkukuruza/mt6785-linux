@@ -52,11 +52,21 @@ const N_VOLTAGES: u32 = 256;
  */
 
 
+/// Shared mutable enable state for the four LDO outputs and the common `en-gpios` pin.
+struct EnableState {
+    en_gpio: *mut kernel::bindings::gpio_desc,
+    active_mask: u8,
+}
+
+// SAFETY: `en_gpio` is a devres-managed GPIO descriptor accessed strictly under the `Mutex`
+// while the I2C device remains bound.
+unsafe impl Send for EnableState {}
+
 /// One output of the chip.
 struct Ldo<'a, const IDX: usize> {
     client: &'a i2c::I2cClient<kernel::device::Bound>,
-    /// Serialises the read-modify-write of the enable register between the four rails.
-    enable_lock: Arc<Mutex<()>>,
+    /// Serialises `en-gpios` and read-modify-write of `REG_ENABLE` across the four rails.
+    state: Arc<Mutex<EnableState>>,
 }
 
 // SAFETY: the I2C core serialises transfers on the client, and the bound client stays valid as
@@ -129,9 +139,30 @@ impl<'a, const IDX: usize> Ldo<'a, IDX> {
 impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
     fn enable(data: &Self) -> Result {
         let mask = 1u8 << IDX;
-        let _guard = data.enable_lock.lock();
-        let before = data.read(REG_ENABLE)?;
+        let mut st = data.state.lock();
+        let was_off = st.active_mask == 0;
+        if was_off && !st.en_gpio.is_null() {
+            // SAFETY: `en_gpio` is valid while bound and `enable` runs in sleepable context.
+            unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 1) };
+        }
+
+        let before = match data.read(REG_ENABLE) {
+            Ok(v) => v,
+            Err(e) => {
+                if was_off && !st.en_gpio.is_null() {
+                    // SAFETY: rollback GPIO enable if I2C read fails.
+                    unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 0) };
+                }
+                return Err(e);
+            }
+        };
         let ret = data.write(REG_ENABLE, before | mask);
+        if ret.is_ok() {
+            st.active_mask |= mask;
+        } else if was_off && !st.en_gpio.is_null() {
+            // SAFETY: rollback GPIO enable if I2C write fails.
+            unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 0) };
+        }
         let after = data.read(REG_ENABLE).unwrap_or(0xff);
 
         dev_dbg!(data.client.as_ref(), "rail {} enable: {:#04x} -> {:#04x}, write {:?}, readback {:#04x}\n",
@@ -142,9 +173,16 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
 
     fn disable(data: &Self) -> Result {
         let mask = 1u8 << IDX;
-        let _guard = data.enable_lock.lock();
+        let mut st = data.state.lock();
         let before = data.read(REG_ENABLE)?;
         let ret = data.write(REG_ENABLE, before & !mask);
+        if ret.is_ok() {
+            st.active_mask &= !mask;
+            if st.active_mask == 0 && !st.en_gpio.is_null() {
+                // SAFETY: all four LDO outputs are disabled; deassert chip enable GPIO.
+                unsafe { kernel::bindings::gpiod_set_value_cansleep(st.en_gpio, 0) };
+            }
+        }
         let after = data.read(REG_ENABLE).unwrap_or(0xff);
 
         dev_dbg!(data.client.as_ref(), "rail {} disable: {:#04x} -> {:#04x}, write {:?}, readback {:#04x}\n",
@@ -154,7 +192,7 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
     }
 
     fn is_enabled(data: &Self) -> Result<bool> {
-        let _guard = data.enable_lock.lock();
+        let _st = data.state.lock();
         let reg = data.read(REG_ENABLE)?;
         let on = (reg & (1u8 << IDX)) != 0;
 
@@ -189,7 +227,10 @@ static VTABLE_3: OpsVTable = create_ops::<Ldo<'static, 3>>();
 kernel::of_device_table! {
     OF_TABLE,
     @none,
-    [of::DeviceId::new(c"xiaomi,wl2866d")]
+    [
+        of::DeviceId::new(c"willsemi,wl2866d"),
+        of::DeviceId::new(c"xiaomi,wl2866d"),
+    ]
 }
 
 kernel::i2c_device_table! {
@@ -229,6 +270,18 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
          * address at all is what the I2C probe already proved; the first write below is the
          * first real evidence that it is the part the board expects.
          */
+        // Optional enable GPIO (`en-gpios`): assert when any LDO output is enabled and
+        // deassert when all four outputs are disabled.
+        // SAFETY: `dev.as_raw()` is a valid bound `struct device *`.
+        let en_gpio = unsafe {
+            kernel::bindings::devm_gpiod_get_optional(
+                dev.as_raw(),
+                c"en".as_ptr(),
+                kernel::bindings::gpiod_flags_GPIOD_OUT_LOW,
+            )
+        };
+        let en_gpio = kernel::error::from_err_ptr(en_gpio)?;
+
         // Discharge off before anything is enabled, as the vendor's sequence does.
         client.smbus_io().try_write8(0x00, REG_DISCHARGE as usize)?;
 
@@ -238,8 +291,14 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
         // regulator core records it as the owner of these regulators.
         let module = kernel::module::this_module::<DriverModule>();
 
-        // One lock for the chip's enable register, shared by its four rails.
-        let enable_lock = Arc::pin_init(kernel::sync::new_mutex!(()), GFP_KERNEL)?;
+        // One shared lock for `en-gpios` and `REG_ENABLE` across the four rails.
+        let state = Arc::pin_init(
+            kernel::sync::new_mutex!(EnableState {
+                en_gpio,
+                active_mask: 0,
+            }),
+            GFP_KERNEL,
+        )?;
 
         /*
          * Each rail is a child node of the controller's node, and that child is what a board's
@@ -263,7 +322,7 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
                     c"dvdd1",
                 ),
                 module,
-                Ldo::<0> { client, enable_lock: enable_lock.clone() },
+                Ldo::<0> { client, state: state.clone() },
             )?,
             _dvdd2: Registration::new(
                 dev,
@@ -272,7 +331,7 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
                     c"dvdd2",
                 ),
                 module,
-                Ldo::<1> { client, enable_lock: enable_lock.clone() },
+                Ldo::<1> { client, state: state.clone() },
             )?,
             _avdd1: Registration::new(
                 dev,
@@ -281,7 +340,7 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
                     c"avdd1",
                 ),
                 module,
-                Ldo::<2> { client, enable_lock: enable_lock.clone() },
+                Ldo::<2> { client, state: state.clone() },
             )?,
             _avdd2: Registration::new(
                 dev,
@@ -290,7 +349,7 @@ impl<'a> i2c::Driver for Wl2866d<'a> {
                     c"avdd2",
                 ),
                 module,
-                Ldo::<3> { client, enable_lock: enable_lock.clone() },
+                Ldo::<3> { client, state: state.clone() },
             )?,
         })
     }

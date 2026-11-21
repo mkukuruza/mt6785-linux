@@ -21,7 +21,7 @@
 	status = "okay";
 
 	wl2866d: regulator@28 {
-		compatible = "xiaomi,wl2866d";
+		compatible = "willsemi,wl2866d";
 		reg = <0x28>;
 		en-gpios = <&pio 195 GPIO_ACTIVE_LOW>;
 
@@ -105,6 +105,8 @@
 		dvdd-supply = <&wl2866d_dvdd2>;
 		dovdd-supply = <&mt6359_vcamio_ldo_reg>;
 		reset-gpios = <&pio 118 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk0_4ma>;
 		status = "okay";
 
 		port {
@@ -114,6 +116,18 @@
 				remote-endpoint = <&seninf1_in_c>;
 			};
 		};
+	};
+
+	/*
+	 * Main camera VCM actuator sits at 7-bit 0x0c on i2c2 (vcamaf rail via
+	 * GPIO34 + vcamio 1.8 V). Kept disabled until a 1-byte I2C IC-info read
+	 * on silicon confirms the exact part (DW9719 / DW9800K).
+	 */
+	ov64b40_vcm: lens@c {
+		compatible = "dongwoon,dw9719";
+		reg = <0x0c>;
+		vdd-supply = <&mt6359_vcamio_ldo_reg>;
+		status = "disabled";
 	};
 };
 
@@ -239,6 +253,13 @@
  * state the bootloader left them.
  */
 &pio {
+	cam_mclk0_4ma: cam-mclk0-4ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO116__FUNC_CMMCLK0>;
+			drive-strength = <4>;
+		};
+	};
+
 	cam_mclk3_4ma: cam-mclk3-4ma {
 		pins-cmd-dat {
 			pinmux = <PINMUX_GPIO121__FUNC_CMMCLK3>;

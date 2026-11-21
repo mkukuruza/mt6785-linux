@@ -64,16 +64,19 @@ static irqreturn_t mtk_rtc_irq_handler_thread(int irq, void *data)
  * Storing the Linux year (base 1900) made Android read 2094 and hang at the boot logo. Linux itself cannot
  * set a year before 1970, so the usable range is reg 2..127 (1970..2095).
  */
-#define MTK_RTC_YEAR_BASE	68
-
-static inline int mtk_rtc_year_to_tm(u16 reg)
+/*
+ * Hardware year register is 7 bits (0..127) relative to a platform base year.
+ * Upstream MT6397/MT6358 boards default to 1900 (year_base = 0); MediaTek Android
+ * bootloaders (e.g. rosemary LK) set start-year = <1968> in DT (year_base = 68).
+ */
+static inline int mtk_rtc_year_to_tm(const struct mt6397_rtc *rtc, u16 reg)
 {
-	return (reg & RTC_AL_YEA_MASK) + MTK_RTC_YEAR_BASE;
+	return (reg & RTC_AL_YEA_MASK) + (int)rtc->year_base;
 }
 
-static inline int mtk_rtc_year_from_tm(int tm_year)
+static inline int mtk_rtc_year_from_tm(const struct mt6397_rtc *rtc, int tm_year)
 {
-	int reg = tm_year - MTK_RTC_YEAR_BASE;
+	int reg = tm_year - (int)rtc->year_base;
 
 	return reg < 0 || reg > RTC_AL_YEA_MASK ? -ERANGE : reg;
 }
@@ -97,7 +100,7 @@ static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
 	tm->tm_mday = data[RTC_OFFSET_DOM];
 	tm->tm_wday = data[RTC_OFFSET_DOW];
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_TC_MTH_MASK;
-	tm->tm_year = mtk_rtc_year_to_tm(data[RTC_OFFSET_YEAR]);
+	tm->tm_year = mtk_rtc_year_to_tm(rtc, data[RTC_OFFSET_YEAR]);
 
 	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_TC_SEC, sec);
 exit:
@@ -130,7 +133,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	int ret, year;
 	u16 data[RTC_OFFSET_COUNT];
 
-	year = mtk_rtc_year_from_tm(tm->tm_year);
+	year = mtk_rtc_year_from_tm(rtc, tm->tm_year);
 	if (year < 0)
 		return year;
 
@@ -189,7 +192,7 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	tm->tm_hour = data[RTC_OFFSET_HOUR] & RTC_AL_HOU_MASK;
 	tm->tm_mday = data[RTC_OFFSET_DOM] & RTC_AL_DOM_MASK;
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_AL_MTH_MASK;
-	tm->tm_year = mtk_rtc_year_to_tm(data[RTC_OFFSET_YEAR]);
+	tm->tm_year = mtk_rtc_year_to_tm(rtc, data[RTC_OFFSET_YEAR]);
 
 	tm->tm_mon--;
 
@@ -206,7 +209,7 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	int ret, year;
 	u16 data[RTC_OFFSET_COUNT];
 
-	year = mtk_rtc_year_from_tm(tm->tm_year);
+	year = mtk_rtc_year_from_tm(rtc, tm->tm_year);
 	if (year < 0)
 		return year;
 
@@ -316,6 +319,15 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	rtc->addr_base = res->start;
 
 	rtc->data = of_device_get_match_data(&pdev->dev);
+	{
+		u32 start_year = 1900;
+
+		of_property_read_u32(pdev->dev.of_node, "start-year", &start_year);
+		if (start_year < 1900)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "invalid start-year %u\n", start_year);
+		rtc->year_base = start_year - 1900;
+	}
 
 	rtc->irq = platform_get_irq(pdev, 0);
 	if (rtc->irq < 0)
@@ -352,8 +364,10 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	}
 
 	rtc->rtc_dev->ops = &mtk_rtc_ops;
-	rtc->rtc_dev->range_min = mktime64(1970, 1, 1, 0, 0, 0);
-	rtc->rtc_dev->range_max = mktime64(2095, 12, 31, 23, 59, 59);
+	rtc->rtc_dev->range_min = mktime64(max_t(u32, 1970, 1900 + rtc->year_base),
+					   1, 1, 0, 0, 0);
+	rtc->rtc_dev->range_max = mktime64(1900 + rtc->year_base + RTC_AL_YEA_MASK,
+					   12, 31, 23, 59, 59);
 
 	return devm_rtc_register_device(rtc->rtc_dev);
 }

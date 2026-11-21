@@ -12,11 +12,13 @@
  * any other wrong value;
  * then the reference values below no longer match and the test must fail.
  */
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "mt6359_gauge_calc.h"
+#include "mt6359_gauge_calc.h" /* include guard must cover the whole header */
 
 static int failures;
 
@@ -140,6 +142,19 @@ int main(int argc, char **argv)
 	       mt6359_uah_to_capacity(2250000 + 56000, 5000000), 46);
 	expect("capacity never above 100", mt6359_uah_to_capacity(9000000, 5000000), 100);
 	expect("capacity never below 0", mt6359_uah_to_capacity(-900000, 5000000), 0);
+
+	/*
+	 * Single canonical charge calculation shared by CHARGE_COUNTER and CAPACITY:
+	 * both consume raw counter ticks relative to base_car_raw, so ticks and uAh can
+	 * never be mixed across boot anchor and runtime re-anchor.
+	 */
+	expect("anchor +100000 raw ticks -> 2508500 uAh",
+	       mt6359_charge_from_anchor(2500000, 1100000, 1000000, 5), 2508500);
+	expect("anchor +1176471 raw ticks -> 2600000 uAh (52 %)",
+	       mt6359_uah_to_capacity(mt6359_charge_from_anchor(2500000, 2176471, 1000000, 5),
+				      5000000), 52);
+	expect("anchor deep discharge clamps at 0 uAh",
+	       mt6359_charge_from_anchor(1000, -1000000, 0, 5), 0);
 
 	if (planted) {
 		/* With a planted constant one of the values above must have failed. */

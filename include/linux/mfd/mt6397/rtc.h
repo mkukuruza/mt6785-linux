@@ -79,6 +79,7 @@ struct mt6397_rtc {
 	struct regmap           *regmap;
 	int                     irq;
 	u32                     addr_base;
+	u32                     year_base;
 	const struct mtk_rtc_data *data;
 	struct reboot_mode_driver reboot;
 };

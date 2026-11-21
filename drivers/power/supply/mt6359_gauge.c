@@ -106,9 +106,9 @@ struct mt6359_gauge {
 	long long charge_full_uah;
 
 	/* Previous counter sample, for current_now. */
-	/* Charge at the resting point the OCV table gave us, and the counter then. */
+	/* Charge at the resting point (uAh) and raw counter ticks at that anchor. */
 	long long base_uah;
-	long long base_car;
+	long long base_car_raw;
 	bool anchored;
 	unsigned long long rest_since_ms;
 	struct power_supply_battery_info *batt;
@@ -331,7 +331,9 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		if (mt6359_gauge_read_reg(g, MT6359_FGADC_CUR_CON0, &raw_cur))
 			return -EIO;
 		{
-			long ua = (long)(s16)raw_cur * 610;
+			long long ua = mt6359_current_to_ua((long long)(s16)raw_cur,
+							    g->r_fg_value,
+							    g->car_tune_value);
 
 			if (ua < -20000)
 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
@@ -357,17 +359,16 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		ret = mt6359_gauge_read_car(g, &car);
 		if (ret)
 			return ret;
-		val->intval = g->base_uah +
-			      mt6359_car_to_uah(car - g->base_car, MT6359_R_FG_NOMINAL);
-		if (val->intval < 0)
-			val->intval = 0;
+		val->intval = mt6359_charge_from_anchor(g->base_uah, car,
+							g->base_car_raw,
+							MT6359_R_FG_NOMINAL);
 		return 0;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		/*
 		 * The upstream conversion, not an invented scheme: the percentage at boot
 		 * comes from power_supply_batinfo_ocv2cap() on the rested voltage, and every
-		 * later read adds the counter's movement since that point, so the number
-		 * follows the charge with the OCV table as its anchor.
+		 * later read adds the counter's movement since that point using the exact
+		 * same mt6359_charge_from_anchor() helper as CHARGE_COUNTER.
 		 */
 		if (!g->anchored || !g->batt || g->charge_full_uah <= 0)
 			return -ENODATA;
@@ -375,8 +376,9 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		ret = mt6359_gauge_read_car(g, &car);
 		if (ret)
 			return ret;
-		car = mt6359_car_to_uah(car, MT6359_R_FG_NOMINAL) - g->base_car +
-		      g->base_uah;
+		car = mt6359_charge_from_anchor(g->base_uah, car,
+						g->base_car_raw,
+						MT6359_R_FG_NOMINAL);
 		val->intval = mt6359_uah_to_capacity(car, g->charge_full_uah);
 		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
@@ -400,9 +402,13 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 			if (!mt6359_iavg_valid(con1)) {
 				if (mt6359_gauge_read_reg(g, MT6359_FGADC_CUR_CON0, &con1))
 					return -EIO;
-				val->intval = (long)(s16)con1 * 610;
+				val->intval = mt6359_current_to_ua((long long)(s16)con1,
+								   g->r_fg_value,
+								   g->car_tune_value);
 			} else {
-				val->intval = mt6359_iavg_to_ua(con0, con1, 100, 5);
+				val->intval = mt6359_iavg_to_ua(con0, con1,
+								g->car_tune_value,
+								g->r_fg_value);
 			}
 		}
 		return 0;
@@ -518,7 +524,7 @@ static int mt6359_gauge_car_show(struct seq_file *s, void *unused)
 	}
 	if (mt6359_gauge_read_car(g, &car))
 		return -EIO;
-	seq_printf(s, "%lld %lld\n", car, car - g->base_car);
+	seq_printf(s, "%lld %lld\n", car, car - g->base_car_raw);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mt6359_gauge_car);
@@ -554,43 +560,37 @@ static void mt6359_gauge_maybe_reanchor(struct mt6359_gauge *g)
 		return;
 	if (mt6359_gauge_read_reg(g, MT6359_FGADC_CUR_CON0, &raw))
 		return;
-	cur_ua = (long)(s16)raw * 610;
+	cur_ua = mt6359_current_to_ua((long long)(s16)raw,
+				      g->r_fg_value, g->car_tune_value);
 	if (abs(cur_ua) > MT6359_REST_UA) {
 		g->rest_since_ms = ktime_to_ms(ktime_get_boottime());
 		return;
 	}
 	/*
-	 * The second anchor source, for the boot when the chosen-node value is absent: the
-	 * PMIC's own hardware-latched power-on OCV (MT6359_AUXADC_ADC19, 0x10aa, low 15
-	 * bits plus a ready flag in bit 15 - the register the vendor takes in
-	 * read_hw_ocv_6359_power_on(), mt6359_gauge.c:1199-1224). Its millivolt conversion
-	 * needs the vendor's REG_to_MV_value() reference and divider, which are in no source
-	 * in this repository, so it is used only when the chosen value is missing and its
-	 * raw value is logged with the anchor.
+	 * Re-anchor from live resting battery voltage (VBAT IIO channel), never
+	 * from LK's stale boot-time /chosen OCV.
 	 */
-	if (mt6359_gauge_chosen_ocv_uV(g->dev, &ocv_uv)) {
-		unsigned int hw_ocv = 0;
-
-		if (regmap_read(g->regmap, 0x10aa, &hw_ocv) || !((hw_ocv >> 15) & 1)) {
-			dev_info(g->dev, "re-anchor skipped: no OCV source\n");
-			return;
-		}
-		dev_info(g->dev,
-			 "re-anchor: chosen OCV absent, hardware-latched raw %u not converted (no REG_to_MV_value constants)\n",
-			 hw_ocv & 0x7fff);
+	if (IS_ERR_OR_NULL(g->vbat))
 		return;
+	{
+		int vbat_mv = 0;
+
+		if (iio_read_channel_processed(g->vbat, &vbat_mv) < 0 || vbat_mv <= 0)
+			return;
+		ocv_uv = (long long)vbat_mv * 1000;
 	}
-	cap = power_supply_batinfo_ocv2cap(g->batt, ocv_uv, 25);
+	cap = power_supply_batinfo_ocv2cap(g->batt, (int)ocv_uv,
+					   g->batt->ocv_temp[0]);
 	if (cap < 0)
 		return;
 	if (mt6359_gauge_read_car(g, &car))
 		return;
-	g->base_car = car;
+	g->base_car_raw = car;
 	g->base_uah = (long long)cap * g->charge_full_uah / 100;
 	g->anchored = true;
 	g->rest_since_ms = ktime_to_ms(ktime_get_boottime());
 	dev_info(g->dev,
-		 "re-anchored: trigger rest (|I| < %d mA held %d s), OCV %lld uV -> %d %%, counter base %lld\n",
+		 "re-anchored: trigger rest (|I| < %d mA held %d s), live VBAT %lld uV -> %d %%, counter base %lld\n",
 		 MT6359_REST_UA / 1000, MT6359_REST_MS / 1000,
 		 ocv_uv, cap, car);
 }
@@ -772,8 +772,7 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 				 ocv_uv, g->batt->ocv_temp[0], pct);
 			if (pct >= 0) {
 				g->base_uah = g->charge_full_uah * pct / 100;
-				g->base_car = mt6359_car_to_uah(g->last_car,
-								MT6359_R_FG_NOMINAL);
+				g->base_car_raw = g->last_car;
 				g->anchored = true;
 				dev_info(&pdev->dev,
 					 "capacity anchored at %d %% from LK's %lld uV (%d C)\n",
@@ -795,11 +794,17 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev, "cannot read current for the anchor (%d)\n", ret);
 			goto no_anchor;
 		}
-		if (abs((int)(s16)cur_raw) * 610 > 50000) {
-			dev_warn(&pdev->dev,
-				 "battery is loaded (%d mA): no OCV anchor, capacity off until a rest\n",
-				 (int)(s16)cur_raw * 610 / 1000);
-			goto no_anchor;
+		{
+			long long cur_ua = mt6359_current_to_ua((long long)(s16)cur_raw,
+								g->r_fg_value,
+								g->car_tune_value);
+
+			if (abs(cur_ua) > MT6359_REST_UA) {
+				dev_warn(&pdev->dev,
+					 "battery is loaded (%lld mA): no OCV anchor, capacity off until a rest\n",
+					 cur_ua / 1000);
+				goto no_anchor;
+			}
 		}
 
 		ret = iio_read_channel_processed(g->vbat, &ocv);
@@ -811,12 +816,12 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 		ocv *= 1000;	/* the channel reports mV */
 		pct = power_supply_batinfo_ocv2cap(g->batt, ocv,
 						   g->batt->ocv_temp[0]);
-		if (pct <= 0) {
+		if (pct < 0) {
 			dev_warn(&pdev->dev, "the OCV table gave no capacity\n");
 			goto no_anchor;
 		}
 		g->base_uah = g->charge_full_uah * pct / 100;
-		g->base_car = mt6359_car_to_uah(g->last_car, MT6359_R_FG_NOMINAL);
+		g->base_car_raw = g->last_car;
 		g->anchored = true;
 		dev_info(&pdev->dev, "capacity anchored at %d %% (%d uV, %d C)\n",
 			 pct, ocv, g->batt->ocv_temp[0]);

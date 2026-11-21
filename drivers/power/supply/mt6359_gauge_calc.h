@@ -184,6 +184,21 @@ static inline int mt6359_ntc_raw_to_temp(unsigned int raw)
 	return mt6359_ntc_table[ARRAY_SIZE(mt6359_ntc_table) - 1].temp_c * 10;
 }
 
+/*
+ * Canonical remaining charge in uAh from an anchored point (base_uah, base_car_raw),
+ * where both car_raw and base_car_raw are raw FGADC counter ticks. Shared by
+ * CHARGE_COUNTER and CAPACITY so ticks and uAh can never be mixed.
+ */
+static inline long long mt6359_charge_from_anchor(long long base_uah,
+						  long long car_raw,
+						  long long base_car_raw,
+						  unsigned int r_fg_mohm)
+{
+	long long uah = base_uah + mt6359_car_to_uah(car_raw - base_car_raw, r_fg_mohm);
+
+	return uah < 0 ? 0 : uah;
+}
+
 /* Charge in uAh -> capacity in percent, clamped to 0..100. */
 static inline int mt6359_uah_to_capacity(long long uah, long long full_uah)
 {
@@ -198,8 +213,6 @@ static inline int mt6359_uah_to_capacity(long long uah, long long full_uah)
 		return 100;
 	return (int)pct;
 }
-
-#endif /* __MT6359_GAUGE_CALC_H__ */
 
 /*
  * The vendor's averaged-current accumulator, decoded exactly as
@@ -216,7 +229,6 @@ static inline int mt6359_uah_to_capacity(long long uah, long long full_uah)
  * With car_tune 100 and R_FG 5 that is 3.05176 in 0.1 mA per count, i.e. 305.176 uA -
  * half the instantaneous current's 610.352 uA LSB, and emphatically not the same unit.
  */
-#define MT6359_UNIT_FG_IAVG	305176
 #ifndef BIT
 #define BIT(n) (1u << (n))
 #endif
@@ -248,3 +260,5 @@ static inline long mt6359_iavg_to_ua(unsigned int con0, unsigned int con1,
 
 	return sign ? -mag : mag;
 }
+
+#endif /* __MT6359_GAUGE_CALC_H__ */

@@ -130,49 +130,7 @@
 	};
 };
 
-/* ------------------------------------------------------------------- NFC */
-
-/*
- * ST21NFC on I2C3 at 0x08. The live tree has the controller bound on this bus
- * [L: i2c3@1100f000/nfc@08], and 400 kHz is the vendor board's bus speed
- * [V: rosemary/cust.dtsi &i2c3 clock-frequency].
- *
- * The controller's two pins come from the vendor's separate GPIO node, which
- * is also what the phone boots with [L: nfc { compatible =
- * "mediatek,nfc-gpio-v2"; gpio-rst = <32>; gpio-irq = <31>; }]:
- *   reset  GPIO32   the vendor driver pulses it low for 20 ms and leaves it
- *                   high, so the line is active low — GPIO_ACTIVE_HIGH here
- *                   matches mainline's own sequence in st-nci/i2c.c
- *                   (gpiod_set_value(reset, 0), then 1)
- *   irq    GPIO31   the live tree has a separate irq_nfc EINT on GPIO31 [L:
- *                   irq_nfc, interrupt-parent pio, interrupts <31 4>], so the
- *                   line is wired level-high
- *
- * The part: fw7 firmware (st21nfc_fw7.bin in /vendor/firmware) is ST's NCI
- * family line, so mainline's st-nci is the right driver and "st,st21nfcc-i2c"
- * its binding for an I2C part [K].
- *
- * Left enabled: the 26 MHz reference is switched by the PMIC clock buffer in
- * the vendor design (CONFIG_MTK_NFC_CLKBUF_ENABLE=y in the stock kernel), and
- * the lead measured on the phone (15.11) that MT6359 DCXO_CW00 (0x788) reads
- * 0x4f1d, i.e. the XO_EXTBUF3 field (the third of XO_SOC, XO_WCN, XO_NFC in the
- * vendor mtk-clkbuf-hw.c XO_NAME order) is in software mode with EN_M = 1: the
- * loader leaves the NFC 26 MHz buffer on, so the controller has its clock and
- * this node needs no driver for that buffer.
- */
-&i2c3 {
-	status = "okay";
-	clock-frequency = <400000>;		/* [V] */
-
-	nfc: nfc@8 {
-		compatible = "st,st21nfcc-i2c";
-		reg = <0x08>;
-		interrupt-parent = <&pio>;
-		interrupts = <31 IRQ_TYPE_LEVEL_HIGH>;	/* [L] irq_nfc */
-		reset-gpios = <&pio 32 GPIO_ACTIVE_HIGH>;	/* [L] nfc gpio-rst */
-		status = "okay";
-	};
-};
+/* NFC on &i2c3 is defined in mt6785-xiaomi-rosemary-nfc.dtsi. */
 
 /* --------------------------------------------------------- IR transmitter */
 

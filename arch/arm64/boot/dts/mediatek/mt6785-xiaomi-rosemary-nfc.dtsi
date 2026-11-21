@@ -30,6 +30,7 @@
 
 &i2c3 {
 	status = "okay";
+	clock-frequency = <400000>;
 
 	nfc: nfc@8 {
 		compatible = "st,st21nfcd-i2c";

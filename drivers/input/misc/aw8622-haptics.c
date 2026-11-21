@@ -65,6 +65,25 @@ struct aw8622_haptic {
 	bool active;
 };
 
+static u64 aw8622_magnitude_to_duty_ns(u64 period_ns, u16 level)
+{
+	u64 duty_ns;
+
+	if (!level)
+		return 0;
+
+	/*
+	 * The LRA follows the AC component of the square wave at resonance:
+	 * 50 % duty is peak vibration, while 0 % and 100 % are both DC silence.
+	 * Map FF_RUMBLE magnitude 0..0xffff linearly onto 0..period_ns/2.
+	 */
+	duty_ns = mul_u64_u32_div(period_ns, level, 2 * AW8622_MAX_MAGNITUDE);
+	if (!duty_ns)
+		duty_ns = period_ns / 100;
+
+	return duty_ns;
+}
+
 static int aw8622_start(struct aw8622_haptic *haptic, u16 level)
 {
 	struct pwm_state state;
@@ -76,26 +95,7 @@ static int aw8622_start(struct aw8622_haptic *haptic, u16 level)
 
 	pwm_init_state(haptic->pwm, &state);
 	state.period = haptic->period_ns;
-	/*
-	 * The actuator is driven by a square wave at its resonance frequency and
-	 * follows the AC part of it: half a period is the strongest drive, no
-	 * drive and a constant level are both silence, and strength falls away
-	 * on either side of 50 %. Measured on the phone with a debugfs look at
-	 * this PWM while an FF_RUMBLE played (15.11): a magnitude of 0xffff gave
-	 * "4807692/4807692 ns" - 100 % duty, a constant level - and the owner
-	 * felt nothing, twice; 0x8000 gave "2403882/4807692 ns" - 50 % - and he
-	 * felt the vibration. The vendor driver runs the same way: its
-	 * aw8622_set_pwm_defalut_state() programs a fixed 50 % duty
-	 * (THRESH = clock / (frequency * 2)) and leaves the strength to the
-	 * waveform it plays.
-	 *
-	 * So the magnitude is mapped onto 0..50 % of the period, and a request
-	 * that rounds below the PWM's smallest step still has to move something.
-	 */
-	state.duty_cycle = div_u64(haptic->period_ns * level,
-				   2 * AW8622_MAX_MAGNITUDE);
-	if (level && !state.duty_cycle)
-		state.duty_cycle = haptic->period_ns / 100;
+	state.duty_cycle = aw8622_magnitude_to_duty_ns(haptic->period_ns, level);
 	state.enabled = true;
 
 	ret = pwm_apply_might_sleep(haptic->pwm, &state);
@@ -126,10 +126,11 @@ static void aw8622_play_work(struct work_struct *work)
 {
 	struct aw8622_haptic *haptic = container_of(work, struct aw8622_haptic,
 						    play_work);
+	u16 level = READ_ONCE(haptic->level);
 
 	mutex_lock(&haptic->lock);
-	if (haptic->level)
-		aw8622_start(haptic, haptic->level);
+	if (level)
+		aw8622_start(haptic, level);
 	else
 		aw8622_stop(haptic);
 	mutex_unlock(&haptic->lock);
@@ -139,11 +140,10 @@ static int aw8622_play_effect(struct input_dev *dev, void *data,
 			      struct ff_effect *effect)
 {
 	struct aw8622_haptic *haptic = input_get_drvdata(dev);
+	u16 level = effect->u.rumble.strong_magnitude ?:
+		    effect->u.rumble.weak_magnitude;
 
-	haptic->level = effect->u.rumble.strong_magnitude;
-	if (!haptic->level)
-		haptic->level = effect->u.rumble.weak_magnitude;
-
+	WRITE_ONCE(haptic->level, level);
 	schedule_work(&haptic->play_work);
 
 	return 0;
@@ -245,13 +245,24 @@ static int aw8622_suspend(struct device *dev)
 	return 0;
 }
 
+static void aw8622_remove(struct platform_device *pdev)
+{
+	struct aw8622_haptic *haptic = platform_get_drvdata(pdev);
+
+	cancel_work_sync(&haptic->play_work);
+	mutex_lock(&haptic->lock);
+	aw8622_stop(haptic);
+	mutex_unlock(&haptic->lock);
+}
+
 static int aw8622_resume(struct device *dev)
 {
 	struct aw8622_haptic *haptic = dev_get_drvdata(dev);
+	u16 level = READ_ONCE(haptic->level);
 
 	mutex_lock(&haptic->lock);
-	if (haptic->level)
-		aw8622_start(haptic, haptic->level);
+	if (level)
+		aw8622_start(haptic, level);
 	mutex_unlock(&haptic->lock);
 
 	return 0;
@@ -267,6 +278,7 @@ MODULE_DEVICE_TABLE(of, aw8622_of_match);
 
 static struct platform_driver aw8622_driver = {
 	.probe = aw8622_probe,
+	.remove = aw8622_remove,
 	.driver = {
 		.name = "aw8622-haptics",
 		.of_match_table = aw8622_of_match,

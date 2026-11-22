@@ -18,6 +18,14 @@
  * The first thing it sends is the HAL's own greeting, because mnld blocks in
  * sendto until somebody listens on mtk_mnl2hal - a receive-only program would
  * look like a hanging daemon.
+ *
+ * The greeting is repeated only while mnld has not spoken yet, and again after
+ * REGREET_SILENCE_MS without a datagram (mnld stopped or restarted). A HAL
+ * says init and start once per session; mnld logs a fresh hal_gps_init and
+ * hal_gps_start for every repeat. mnld sends at 1 Hz with gaps up to 1.6 s
+ * (240-s run, 22.11), and re-greeting on every 1-s poll timeout gave it 89
+ * inits and starts in 3 minutes; greeting this way gives it one (both runs
+ * on boot_a comb69, 22.11).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -39,6 +47,10 @@
 /* HAL -> mnld commands, from begonia's HAL emulator (begonia-notes.md:437). */
 #define CMD_INIT 101
 #define CMD_START 102
+
+/* Silence after which mnld is taken to have stopped and is greeted again. */
+#define POLL_MS 1000
+#define REGREET_SILENCE_MS 10000
 
 static volatile sig_atomic_t g_stop;
 
@@ -179,9 +191,11 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	int heard = 0, silent_ms = 0;
+
 	while (!g_stop) {
 		struct pollfd pfd = { .fd = rx, .events = POLLIN };
-		int pr = poll(&pfd, 1, 1000);
+		int pr = poll(&pfd, 1, POLL_MS);
 
 		if (pr < 0) {
 			if (errno == EINTR)
@@ -190,15 +204,27 @@ int main(int argc, char **argv)
 		}
 		if (pr == 0) {
 			/* Nothing from the daemon yet: keep telling it we are
-			 * here, because it retries sendto and gives up. */
-			send_abstract(tx, SOCK_TO_MNL);
+			 * here, because it retries sendto and gives up. Once
+			 * it has spoken, greet again only after a long
+			 * silence, never across its ordinary 1-2 s gaps. */
+			silent_ms += POLL_MS;
+			if (!heard || silent_ms >= REGREET_SILENCE_MS) {
+				if (heard && getenv("GPS_ENGINE_VERBOSE"))
+					fprintf(stderr, "nmea-forward: %d ms silent, greeting again\n",
+						silent_ms);
+				send_abstract(tx, SOCK_TO_MNL);
+				silent_ms = 0;
+			}
 			continue;
 		}
 		if (pfd.revents & POLLIN) {
 			ssize_t n = recv(rx, buf, sizeof(buf), 0);
 
-			if (n > 0)
+			if (n > 0) {
+				heard = 1;
+				silent_ms = 0;
 				emit_sentences(buf, (size_t)n);
+			}
 		}
 	}
 

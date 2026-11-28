@@ -131,6 +131,31 @@ static void mtk_mipi_tx_config_calibration_data(struct mtk_mipi_tx *mipi_tx)
 	}
 }
 
+/*
+ * Without an efuse cell, read back the impedance codes the bootloader left in
+ * the lanes instead of programming the mid code (0x10) into every lane. On
+ * MT6785 the loader trims each lane (rosemary: P 24/18/24/18/16 and N
+ * 20/18/28/17/16 for the lanes at 0x100..0x500), and the vendor kernel keeps
+ * that trim the same way: backup_mipitx_impedance() at probe and
+ * refill_mipitx_impedance() on every power-on (mt6785 ddp_dsi.c). Bit j of the
+ * code is bit 0 of register 0x100 * (lane + 1) + 4 * j, the layout
+ * mtk_mipi_tx_config_calibration_data() writes; a lane the loader left at
+ * zero still gets the mid code there.
+ */
+static void mtk_mipi_tx_read_calibration_data(struct mtk_mipi_tx *mipi_tx)
+{
+	int i, j;
+
+	for (i = 0; i < 5; i++) {
+		u32 code = 0;
+
+		for (j = 0; j < 10; j++)
+			code |= (readl(mipi_tx->regs + MIPITX_D2P_RTCODE * (i + 1) +
+				       j * 4) & 1) << j;
+		mipi_tx->rt_code[i] = code;
+	}
+}
+
 static void mtk_mipi_tx_power_on_signal(struct phy *phy)
 {
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
@@ -176,4 +201,5 @@ const struct mtk_mipitx_data mt8183_mipitx_data = {
 	.mipi_tx_clk_ops = &mtk_mipi_tx_pll_ops,
 	.mipi_tx_enable_signal = mtk_mipi_tx_power_on_signal,
 	.mipi_tx_disable_signal = mtk_mipi_tx_power_off_signal,
+	.mipi_tx_read_calibration = mtk_mipi_tx_read_calibration_data,
 };

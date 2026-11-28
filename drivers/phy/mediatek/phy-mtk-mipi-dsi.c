@@ -72,6 +72,13 @@ static void mtk_mipi_tx_get_calibration_datal(struct mtk_mipi_tx *mipi_tx)
 
 	cell = nvmem_cell_get(mipi_tx->dev, "calibration-data");
 	if (IS_ERR(cell)) {
+		if (mipi_tx->driver_data->mipi_tx_read_calibration) {
+			mipi_tx->driver_data->mipi_tx_read_calibration(mipi_tx);
+			dev_info(mipi_tx->dev, "no calibration cell, keeping the RT codes the loader set: %03x %03x %03x %03x %03x\n",
+				 mipi_tx->rt_code[0], mipi_tx->rt_code[1], mipi_tx->rt_code[2],
+				 mipi_tx->rt_code[3], mipi_tx->rt_code[4]);
+			return;
+		}
 		dev_info(mipi_tx->dev, "can't get nvmem_cell_get, ignore it\n");
 		return;
 	}

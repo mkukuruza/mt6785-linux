@@ -400,7 +400,10 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	if (!mtk_crtc->boot_quiesced) {
 		mtk_mutex_disable(mtk_crtc->mutex);
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
-			if (mtk_ddp_comp_get_type(mtk_crtc->ddp_comp[i]->id) == MTK_DSI)
+			unsigned int id = mtk_crtc->ddp_comp[i]->id;
+
+			if (id == DDP_COMPONENT_DSI0 || id == DDP_COMPONENT_DSI1 ||
+			    id == DDP_COMPONENT_DSI2 || id == DDP_COMPONENT_DSI3)
 				continue;
 			mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
 		}

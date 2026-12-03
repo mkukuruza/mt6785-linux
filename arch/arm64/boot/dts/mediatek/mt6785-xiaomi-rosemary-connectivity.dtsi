@@ -229,12 +229,25 @@
 	};
 };
 
+/*
+ * VCN33_1 and VCN33_2 feed the MT6631 A-die. The stock kernel programs only one
+ * voltage on each (connectivity/common/common_main/platform/mt6785.c):
+ * VCN33_1 3.3 V when connsys powers on (consys_hw_vcn18_ctrl()), VCN33_2 2.8 V
+ * while GPS or FM is on in co-clock mode and for the efuse read at power-on
+ * (consys_hw_vcn28_ctrl(); WMT_SOC.cfg has co_clock_flag=1), and the stock
+ * phone reads 3.3 V and 2.8 V for them. The phone starts with both at the
+ * LDO's top step, 3.5 V (VOSEL 0xf at 0x1f98 and 0x1f9c). With no constraint
+ * the regulator core refuses the WMT driver's voltage calls ("voltage
+ * operation not allowed") and both rails run at 3.5 V. A fixed constraint
+ * makes the core program the stock voltage when the PMIC regulators register,
+ * before connsys enables them, and no later request can raise it.
+ */
 &mt6359_vcn33_1_ldo_reg {
 	regulator-min-microvolt = <3300000>;
-	regulator-max-microvolt = <3600000>;
+	regulator-max-microvolt = <3300000>;
 };
 
 &mt6359_vcn33_2_ldo_reg {
 	regulator-min-microvolt = <2800000>;
-	regulator-max-microvolt = <3600000>;
+	regulator-max-microvolt = <2800000>;
 };

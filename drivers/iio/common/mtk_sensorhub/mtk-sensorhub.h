@@ -34,6 +34,7 @@ struct mtk_sh {
 	struct mutex lock;		/* serialises ring drain and stats */
 	struct mutex tx_lock;		/* serialises CHRE transactions */
 	struct completion chre_rx_comp;
+	struct completion init_done;
 	spinlock_t chre_rx_lock;
 	u8 chre_rx_buf[288];
 	unsigned int chre_rx_len;

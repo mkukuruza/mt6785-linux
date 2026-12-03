@@ -41,7 +41,7 @@
 /* how long an IPI_SENSOR SET_CONFIG ACK may take */
 #define MTK_SH_ACK_TIMEOUT_MS		200
 /* CHRE handshake timeouts and retry limit (nanohub/comms.c) */
-#define MTK_SH_CHRE_ACK_TIMEOUT_MS	10
+#define MTK_SH_CHRE_ACK_TIMEOUT_MS	100
 #define MTK_SH_CHRE_REPLY_TIMEOUT_MS	70
 #define MTK_SH_CHRE_MAX_RETRIES		10
 /* the ring the vendor reserves for the hub: SENS_MEM_ID, 1 MiB */
@@ -139,6 +139,7 @@ static void mtk_sh_ipi_handler(void *data, unsigned int len, void *priv)
 	switch (notify.event) {
 	case MTK_SH_NOTIFY_INIT_DONE:
 		dev_info(sh->dev, "SCP sensorhub init done\n");
+		complete(&sh->init_done);
 		break;
 	case MTK_SH_NOTIFY_DIRECT_PUSH:
 	case MTK_SH_NOTIFY_FIFO_FULL:
@@ -261,8 +262,19 @@ static int mtk_sh_chre_write_locked(struct mtk_sh *sh, const u8 *pkt,
 			ret = -EBUSY;
 			continue;
 		}
-		if (reason != MTK_SH_CMD_ACK)
+		if (reason == MTK_SH_CMD_WRITE) {
+			if (payload_len < 1 || !payload) {
+				dev_warn(sh->dev, "CHRE short write reply (seq=%u plen=%u)\n",
+					 rx_seq, payload_len);
+				return -EBADMSG;
+			}
+			return payload[0] == 1 ? 0 : -EIO;
+		}
+		if (reason != MTK_SH_CMD_ACK) {
+			dev_warn(sh->dev, "CHRE unexpected reply seq=%u reason=%#x plen=%u\n",
+				 rx_seq, reason, payload_len);
 			return -EPROTO;
+		}
 
 		if (!wait_for_completion_timeout(&sh->chre_rx_comp,
 				msecs_to_jiffies(MTK_SH_CHRE_REPLY_TIMEOUT_MS)))
@@ -299,20 +311,12 @@ int mtk_sh_chre_write(struct mtk_sh *sh, const u8 *pkt, size_t len, u32 seq)
 
 int mtk_sh_dvfs_vote(struct mtk_sh *sh, bool enable)
 {
-	u32 zero = 0;
-	int ret;
-
-	if (!enable)
-		return 0;
-
-	ret = scp_ipi_send(sh->scp, SCP_IPI_DVFS_SET_FREQ, &zero,
-			   sizeof(zero), 0);
-	if (ret)
-		dev_warn(sh->dev, "DVFS vote failed: %d\n", ret);
-	else
-		dev_dbg(sh->dev, "DVFS vote sent\n");
-
-	return ret;
+	/*
+	 * mtk_scp already keeps the SCP on mainpll_d2_d4 (136.5 MHz); sending
+	 * SCP_IPI_DVFS_SET_FREQ without programming EXPECTED_FREQ_REG triggers
+	 * an SCP watchdog reset on MT6785.
+	 */
+	return 0;
 }
 
 int mtk_sh_chre_config(struct mtk_sh *sh, u8 type, bool enable,
@@ -465,6 +469,7 @@ static int mtk_sh_probe(struct platform_device *pdev)
 	mutex_init(&sh->tx_lock);
 	spin_lock_init(&sh->chre_rx_lock);
 	init_completion(&sh->chre_rx_comp);
+	init_completion(&sh->init_done);
 
 	sh->scp = scp_get(pdev);
 	if (!sh->scp)
@@ -501,6 +506,9 @@ static int mtk_sh_probe(struct platform_device *pdev)
 	debugfs_create_file("ring", 0444, sh->debugfs, sh, &mtk_sh_debugfs_fops);
 
 	platform_set_drvdata(pdev, sh);
+
+	/* Wait for the SCP sensorhub task to announce init done before SET_CONFIG */
+	wait_for_completion_timeout(&sh->init_done, msecs_to_jiffies(2500));
 
 	/* announce the DRAM FIFO once before any sensor is used */
 	ret = mtk_sh_set_config(sh);

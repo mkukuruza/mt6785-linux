@@ -167,15 +167,6 @@ static void mtk_mipi_phy_vendor_ana(struct device *dev, void __iomem *base,
 	}
 }
 
-static void mtk_mipi_phy_dump(struct device *dev, void __iomem *base, const char *when)
-{
-	dev_info(dev, "DIAG ana %s: A 0x00 %08x %08x %08x %08x | B 0x00 %08x %08x %08x %08x\n",
-		when,
-		readl(base + 0x00), readl(base + 0x04), readl(base + 0x08), readl(base + 0x0c),
-		readl(base + CSIXB_OFFSET + 0x00), readl(base + CSIXB_OFFSET + 0x04),
-		readl(base + CSIXB_OFFSET + 0x08), readl(base + CSIXB_OFFSET + 0x0c));
-}
-
 /*
  * The analog lane receivers and the ready flag, from the stock HAL's own power-on for one half
  * (SeninfDrvImp::hal_csirx_phyA_power_on, libcam.halsensor.so 0x32a40, read from
@@ -631,7 +622,6 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
 	void __iomem *base = port->base;
 
-	mtk_mipi_phy_dump(&phy->dev, base, "before");
 	mtk_mipi_phy_lanes(&phy->dev, base, false);
 
 	/*
@@ -789,8 +779,6 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	mtk_mipi_phy_lanes(&phy->dev, base, true);
 	if (!(port->type == CDPHY && port->mode == CPHY))
 		mtk_mipi_phy_hal_check(&phy->dev, base);
-
-		mtk_mipi_phy_dump(&phy->dev, base, "after");
 
 	/* And once more when the sensor has had time to transmit. */
 	schedule_delayed_work(&port->status_work, msecs_to_jiffies(500));

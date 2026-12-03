@@ -1,23 +1,6 @@
-# Stock HAL receiver sequence: raw disassembly (note 190)
+# Stock HAL receiver sequence notes (note 190)
 
-Taken from `/path/to/project/scratch/native/5-cameras/vendor-img/libcam.halsensor.so`
-(Android 11 stock `vendor_b`), `llvm-objdump -d --no-show-raw-insn`, one file per function:
-
-| file | symbol | range |
-|---|---|---|
-| `phyA_init.txt` | `SeninfDrvImp::hal_csirx_phyA_init` | 0x32208-0x32520 |
-| `phyA_power_on.txt` | `hal_csirx_phyA_power_on` | 0x32a40-0x32c08 |
-| `phyA_setting.txt` | `hal_csirx_phyA_setting` | 0x32c08-0x32ed8 |
-| `dphy_init.txt` | `hal_csirx_dphy_init` | 0x32078-0x32198 |
-| `dphy_setting.txt` | `hal_csirx_dphy_setting` | 0x32ed8-0x33108 |
-| `seninf_setting.txt` | `hal_csirx_seninf_setting` | 0x32870-0x328a0 |
-| `seninf_top_setting.txt` | `hal_csirx_seninf_top_setting` | 0x328a0-0x32a40 |
-| `seninf_csi2_setting.txt` | `hal_csirx_seninf_csi2_setting` | 0x326f8-0x32870 |
-| `setSeninfCsiMipi.txt` | `setSeninfCsiMipi` | 0x325e8-0x326f8 |
-| `setSeninfTopMuxCtrl.txt` | `setSeninfTopMuxCtrl` | 0x30b90-0x30c60 |
-| `setSeninfMuxCtrl.txt` | `setSeninfMuxCtrl` | 0x31638-0x316e0 |
-| `setSeninfCamMuxSrc.txt` | `setSeninfCamMuxSrc` | 0x30f40-0x31000 |
-| `enableCamMUX.txt` | `enableCamMUX` | 0x2fd00-0x2fd78 |
+Extracted from `libcam.halsensor.so` (Android 11 stock `vendor_b`). Raw per-function disassembly `.txt` dumps were moved out of the clean kernel tree; see `TABLE.md` and `ANALOG.md` here for the decoded sequences and register tables.
 
 ## What the disassembly says about the bases
 

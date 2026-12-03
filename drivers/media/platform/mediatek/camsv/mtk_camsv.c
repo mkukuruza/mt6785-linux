@@ -179,7 +179,6 @@ struct mtk_camsv {
 	struct vb2_queue queue;
 	struct media_pipeline pipeline;
 	phys_addr_t base_pa;
-	bool stream_dump;
 	unsigned int irq_count;
 	struct v4l2_format cur_fmt;
 	struct v4l2_mbus_framefmt mbus_fmt;
@@ -272,27 +271,6 @@ static bool camsv_buf_written(struct mtk_camsv *camsv, struct camsv_buf *b)
 static inline struct mtk_camsv *to_camsv(struct video_device *vdev)
 {
 	return container_of(vdev, struct mtk_camsv, vdev);
-}
-
-/* DIAG (not for upstream): the engine's first 0x100, read-only, eight words a line. */
-static void camsv_dump_engine(struct mtk_camsv *camsv)
-{
-	unsigned int off;
-
-	static const unsigned int ranges[][2] = {
-		{ 0x000, 0x100 }, { 0x100, 0x140 }, { 0x200, 0x2c0 }, { 0x500, 0x540 },
-	};
-	unsigned int r;
-
-	for (r = 0; r < ARRAY_SIZE(ranges); r++)
-	for (off = ranges[r][0]; off < ranges[r][1]; off += 0x20)
-		dev_info(camsv->dev,
-			 "camsv 0x%08llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			 (unsigned long long)camsv->base_pa + off,
-			 readl(camsv->base + off), readl(camsv->base + off + 4),
-			 readl(camsv->base + off + 8), readl(camsv->base + off + 0xc),
-			 readl(camsv->base + off + 0x10), readl(camsv->base + off + 0x14),
-			 readl(camsv->base + off + 0x18), readl(camsv->base + off + 0x1c));
 }
 
 /* ---- register programming, cezanne map ---- */
@@ -545,10 +523,6 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 	/* The vendor mask is written here, not only when a buffer happens to be armed first
 	 * (cezanne map, 5-cameras.md §3.2: INT_EN 0x0018 = 0x31871), so the engine can report a
 	 * frame even if userspace queues late. */
-	/* DIAG: which of the engine's first 0x100 offsets are live on this generation. */
-	if (camsv->stream_dump)
-		camsv_dump_engine(camsv);
-
 	dev_info(camsv->dev, "stream on: %u buffers, %ux%u, INT_EN 0x%08x (0x%08llx)\n", count,
 		 camsv->cur_fmt.fmt.pix.width, camsv->cur_fmt.fmt.pix.height,
 		 readl(camsv->base + CAMSV_INT_EN),
@@ -829,7 +803,6 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 		return PTR_ERR(camsv->base);
 
 	camsv->base_pa = platform_get_resource(pdev, IORESOURCE_MEM, 0)->start;
-	camsv->stream_dump = true;
 	camsv->irq = platform_get_irq(pdev, 0);
 	if (camsv->irq < 0)
 		return camsv->irq;

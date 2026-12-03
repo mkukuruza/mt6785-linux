@@ -118,10 +118,6 @@ module_param(vendor_mode, int, 0644);
 MODULE_PARM_DESC(vendor_mode,
 		 "1 = program the vendor init and preview register tables instead of mainline's mode setup");
 
-/* Read the sensor's frame counter at stream on: on by default, off by imx355.diag_frames=0. */
-static bool diag_frames = true;
-module_param(diag_frames, bool, 0644);
-MODULE_PARM_DESC(diag_frames, "read the frame counter 0x0005 six times at stream on");
 MODULE_PARM_DESC(test_pattern,
 		 "force the sensor test pattern at stream on: -1 = leave the control alone, 0..4 = force");
 #define IMX355_TEST_PATTERN_DISABLED		0
@@ -849,7 +845,6 @@ static int imx355_entity_init_state(struct v4l2_subdev *subdev,
 }
 
 /* Start streaming */
-static void imx355_diag_mipi(struct imx355 *imx355);
 
 /*
  * The stock HAL's own register tables for this module, copied whole from the vendor driver
@@ -1038,122 +1033,7 @@ vendor_tail:
 	cci_write(imx355->regmap, IMX355_REG_MODE_SELECT, IMX355_MODE_STREAMING,
 		  &ret);
 
-	{
-		u64 pat = 0;
-
-		cci_read(imx355->regmap, IMX355_REG_TEST_PATTERN, &pat, NULL);
-		dev_info(imx355->dev, "DIAG test pattern: 0x0600/0x0601 = 0x%04llx (%s)\n",
-			 pat, pat ? "a pattern is on" : "off");
-	}
-
-	/* The registers the receiver on the other end depends on, read back. */
-	imx355_diag_mipi(imx355);
-
-	/*
-	 * Whether the sensor generates frames at all, which decides the side of the fault.
-	 * 0x0005 is the frame counter of this Sony family (the in-tree imx111 driver
-	 * names the same register IMX111_FRAME_COUNTER, imx111.c:31). Read six
-	 * times 100 ms apart: a run that increments means the sensor produces frames
-	 * and the fault is on the wires or in the receiver; a stuck value means the
-	 * sensor never started (no PLL lock, wrong clock, incomplete streaming).
-	 */
-	if (diag_frames) {
-		u64 f[6] = { 0 };
-		unsigned int i, moved = 0;
-
-		for (i = 0; i < ARRAY_SIZE(f); i++) {
-			cci_read(imx355->regmap, CCI_REG8(0x0005), &f[i], NULL);
-			if (i && f[i] != f[i - 1])
-				moved++;
-			if (i + 1 < ARRAY_SIZE(f))
-				msleep(100);
-		}
-
-		dev_info(imx355->dev,
-			 "DIAG frames: 0x0005 %02llx %02llx %02llx %02llx %02llx %02llx (%s)\n",
-			 f[0], f[1], f[2], f[3], f[4], f[5],
-			 moved ? "counting: the sensor produces frames" :
-				 "stuck: the sensor never started");
-	}
-
-	/*
-	 * The MIPI transmitter's own registers, read again while the frames are running: if the sensor
-	 * counts frames and this block still holds the values the mode table set, then the transmit side
-	 * is as configured as any source says it can be. Three words are read that no vendor table ever
-	 * writes - 0x3050 (never written by imx355ofilmmipiraw_Sensor.c at all), 0x3060 (the long-exposure
-	 * multiplier, set only by write_shutter) and 0x0832 - so their values are printed as facts, not
-	 * compared with anything.
-	 */
-	{
-		u64 a = 0, b = 0, c = 0, d = 0, e = 0;
-
-		cci_read(imx355->regmap, CCI_REG8(0x3050), &a, NULL);
-		cci_read(imx355->regmap, CCI_REG8(0x3060), &b, NULL);
-		cci_read(imx355->regmap, CCI_REG8(0x0832), &c, NULL);
-		cci_read(imx355->regmap, CCI_REG8(0x0100), &d, NULL);
-		cci_read(imx355->regmap, CCI_REG16(0x0114), &e, NULL);
-		dev_info(imx355->dev,
-			 "DIAG tx: 0x0100 %02llx 0x0114 %02llx 0x3050 %02llx 0x3060 %02llx 0x0832 %02llx (vendor never writes 0x3050)\n",
-			 d, e, a, b, c);
-	}
-
 	return ret;
-}
-
-/*
- * What the sensor answers once it has been told to stream, printed next to the values the vendor
- * driver for this module writes for its own preview mode
- * (poco-m5s/research/native/5-cameras/tables/imx355ofilm_tables.h:35-52: 0x0112 and 0x0113 are
- * 0x0a, 0x0114 is 0x03 for four lanes, 0x0820 is 0x07e0 = 2016 Mb/s, 0x0301 0x05, 0x0303 0x01,
- * 0x0305 0x02, 0x030d 0x04, 0x030e 0x0054, VTS 0x0e4c, HTS 0x072c). A sensor whose MIPI or PLL
- * registers are not what this module needs transmits nothing a receiver can lock to, and until
- * now nothing ever read them back: the trial only knew that s_stream() returned 0.
- */
-static void imx355_diag_mipi(struct imx355 *imx355)
-{
-	u64 mode = 0, r112 = 0, r113 = 0, r114 = 0, r820 = 0;
-	u64 r301 = 0, r303 = 0, r305 = 0, r30d = 0, r30e = 0, vts = 0, hts = 0;
-	u64 t[9] = { 0 };
-
-	cci_read(imx355->regmap, CCI_REG8(0x0100), &mode, NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0112), &r112, NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0113), &r113, NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0114), &r114, NULL);
-	cci_read(imx355->regmap, CCI_REG16(0x0820), &r820, NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0301), &r301, NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0303), &r303, NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0305), &r305, NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x030d), &r30d, NULL);
-	cci_read(imx355->regmap, CCI_REG16(0x030e), &r30e, NULL);
-	cci_read(imx355->regmap, CCI_REG16(0x0340), &vts, NULL);
-	cci_read(imx355->regmap, CCI_REG16(0x0342), &hts, NULL);
-
-	dev_info(imx355->dev,
-		 "DIAG mipi: 0x0100 0x%02llx, 0x0112 0x%02llx (vendor 0x0a), 0x0113 0x%02llx (0x0a), 0x0114 0x%02llx (0x03 = 4 lanes)\n",
-		 mode, r112, r113, r114);
-	dev_info(imx355->dev,
-		 "DIAG mipi: 0x0820 0x%04llx (vendor 0x07e0), 0x0301 0x%02llx (0x05), 0x0303 0x%02llx (0x01), 0x0305 0x%02llx (0x02), 0x030d 0x%02llx (0x04), 0x030e 0x%04llx (0x0054)\n",
-		 r820, r301, r303, r305, r30d, r30e);
-	dev_info(imx355->dev,
-		 "DIAG mipi: VTS 0x%04llx (vendor 0x0e4c), HTS 0x%04llx (0x072c)\n",
-		 vts, hts);
-
-	/*
-	 * The MIPI global timing words: the clock-lane and settle settings the receiver has to
-	 * agree with. 0x0830/0x0831 are the ones that pick the clock lane's mode on this part.
-	 */
-	cci_read(imx355->regmap, CCI_REG8(0x0800), &t[0], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0802), &t[1], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0804), &t[2], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0806), &t[3], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0808), &t[4], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x080a), &t[5], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x080c), &t[6], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0830), &t[7], NULL);
-	cci_read(imx355->regmap, CCI_REG8(0x0831), &t[8], NULL);
-	dev_info(imx355->dev,
-		 "DIAG mipi timing: 0800 %02llx 0802 %02llx 0804 %02llx 0806 %02llx 0808 %02llx 080a %02llx 080c %02llx 0830 %02llx 0831 %02llx\n",
-		 t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
 }
 
 /* Stop streaming */
@@ -1289,24 +1169,14 @@ static int imx355_power_off(struct device *dev)
 	return 0;
 }
 
-/*
- * DIAG (not for upstream): bring the rails up one by one, in the order the vendor's per-position
- * hardware list gives for this camera, and log every step with its result - the enable return
- * code, the voltage the regulator core reports, whether it says enabled, the reset line's value
- * and the memory clock's rate. The vendor's order is MCLK, AVDD, DOVDD, DVDD, PDN, RST
- * (drivers/misc/mediatek/imgsensor/src/mt6785/camera_hw/imgsensor_cfg_table.c, the MAIN2 entry at
- * :60-70 - our IMX355 is cam2); the delays the vendor's hardware layer applies are not in the GPL
- * drop, so the ones from 5-cameras.md §1.2 are kept: 1 ms after the rails, 5 ms after reset is
- * released.
- */
-static void imx355_diag_rail(struct device *dev, const char *name, struct regulator *r)
+static int imx355_enable_rail(struct regulator *r)
 {
-	int ret;
+	int ret = regulator_enable(r);
 
-	ret = regulator_enable(r);
-	dev_warn(dev, "DIAG: %s enable -> %d, %d uV, enabled %d\n", name, ret,
-		 regulator_get_voltage(r), regulator_is_enabled(r));
+	if (ret)
+		return ret;
 	usleep_range(1000, 1200);
+	return 0;
 }
 
 static int imx355_power_on(struct device *dev)
@@ -1320,22 +1190,30 @@ static int imx355_power_on(struct device *dev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable clocks");
 
-	dev_warn(dev, "DIAG: MCLK on -> %d, rate %lu Hz\n", ret,
-		 clk_get_rate(imx355->clk));
-
 	/* Vendor order: AVDD, DOVDD, DVDD (supplies 0, 2, 1 of this driver's bulk list). */
-	imx355_diag_rail(dev, "avdd", imx355->supplies[0].consumer);
-	imx355_diag_rail(dev, "dovdd", imx355->supplies[2].consumer);
-	imx355_diag_rail(dev, "dvdd", imx355->supplies[1].consumer);
+	ret = imx355_enable_rail(imx355->supplies[0].consumer);
+	if (ret)
+		goto err_clk;
+	ret = imx355_enable_rail(imx355->supplies[2].consumer);
+	if (ret)
+		goto err_avdd;
+	ret = imx355_enable_rail(imx355->supplies[1].consumer);
+	if (ret)
+		goto err_dovdd;
 
 	usleep_range(1000, 2000);
-	dev_warn(dev, "DIAG: reset %s -> 0 (release), was %d\n",
-		 imx355->reset_gpio ? "present" : "absent",
-		 imx355->reset_gpio ? gpiod_get_value_cansleep(imx355->reset_gpio) : -1);
 	gpiod_set_value_cansleep(imx355->reset_gpio, 0);
 	usleep_range(10000, 11000);
 
 	return 0;
+
+err_dovdd:
+	regulator_disable(imx355->supplies[2].consumer);
+err_avdd:
+	regulator_disable(imx355->supplies[0].consumer);
+err_clk:
+	clk_disable_unprepare(imx355->clk);
+	return ret;
 }
 
 static DEFINE_RUNTIME_DEV_PM_OPS(imx355_pm_ops, imx355_power_off,

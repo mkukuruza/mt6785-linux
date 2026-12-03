@@ -47,39 +47,40 @@ struct audio_gpio_attr {
 	const char *name;
 	bool gpio_prepare;
 	struct pinctrl_state *gpioctrl;
+	bool optional;
 };
 
 static struct audio_gpio_attr aud_gpios[MT6785_AFE_GPIO_GPIO_NUM] = {
-	[MT6785_AFE_GPIO_DAT_MISO_OFF] = {"aud_dat_miso_off", false, NULL},
-	[MT6785_AFE_GPIO_DAT_MISO_ON] = {"aud_dat_miso_on", false, NULL},
-	[MT6785_AFE_GPIO_DAT_MOSI_OFF] = {"aud_dat_mosi_off", false, NULL},
-	[MT6785_AFE_GPIO_DAT_MOSI_ON] = {"aud_dat_mosi_on", false, NULL},
-	[MT6785_AFE_GPIO_I2S0_OFF] = {"aud_gpio_i2s0_off", false, NULL},
-	[MT6785_AFE_GPIO_I2S0_ON] = {"aud_gpio_i2s0_on", false, NULL},
-	[MT6785_AFE_GPIO_I2S1_OFF] = {"aud_gpio_i2s1_off", false, NULL},
-	[MT6785_AFE_GPIO_I2S1_ON] = {"aud_gpio_i2s1_on", false, NULL},
-	[MT6785_AFE_GPIO_I2S2_OFF] = {"aud_gpio_i2s2_off", false, NULL},
-	[MT6785_AFE_GPIO_I2S2_ON] = {"aud_gpio_i2s2_on", false, NULL},
-	[MT6785_AFE_GPIO_I2S3_OFF] = {"aud_gpio_i2s3_off", false, NULL},
-	[MT6785_AFE_GPIO_I2S3_ON] = {"aud_gpio_i2s3_on", false, NULL},
-	[MT6785_AFE_GPIO_I2S5_OFF] = {"aud_gpio_i2s5_off", false, NULL},
-	[MT6785_AFE_GPIO_I2S5_ON] = {"aud_gpio_i2s5_on", false, NULL},
-	[MT6785_AFE_GPIO_TDM_OFF] = {"aud_gpio_tdm_off", false, NULL},
-	[MT6785_AFE_GPIO_TDM_ON] = {"aud_gpio_tdm_on", false, NULL},
-	[MT6785_AFE_GPIO_VOW_DAT_OFF] = {"vow_dat_miso_off", false, NULL},
-	[MT6785_AFE_GPIO_VOW_DAT_ON] = {"vow_dat_miso_on", false, NULL},
-	[MT6785_AFE_GPIO_VOW_CLK_OFF] = {"vow_clk_miso_off", false, NULL},
-	[MT6785_AFE_GPIO_VOW_CLK_ON] = {"vow_clk_miso_on", false, NULL},
+	[MT6785_AFE_GPIO_DAT_MISO_OFF] = {"aud_dat_miso_off", false, NULL, false},
+	[MT6785_AFE_GPIO_DAT_MISO_ON] = {"aud_dat_miso_on", false, NULL, false},
+	[MT6785_AFE_GPIO_DAT_MOSI_OFF] = {"aud_dat_mosi_off", false, NULL, false},
+	[MT6785_AFE_GPIO_DAT_MOSI_ON] = {"aud_dat_mosi_on", false, NULL, false},
+	[MT6785_AFE_GPIO_I2S0_OFF] = {"aud_gpio_i2s0_off", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S0_ON] = {"aud_gpio_i2s0_on", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S1_OFF] = {"aud_gpio_i2s1_off", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S1_ON] = {"aud_gpio_i2s1_on", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S2_OFF] = {"aud_gpio_i2s2_off", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S2_ON] = {"aud_gpio_i2s2_on", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S3_OFF] = {"aud_gpio_i2s3_off", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S3_ON] = {"aud_gpio_i2s3_on", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S5_OFF] = {"aud_gpio_i2s5_off", false, NULL, true},
+	[MT6785_AFE_GPIO_I2S5_ON] = {"aud_gpio_i2s5_on", false, NULL, true},
+	[MT6785_AFE_GPIO_TDM_OFF] = {"aud_gpio_tdm_off", false, NULL, true},
+	[MT6785_AFE_GPIO_TDM_ON] = {"aud_gpio_tdm_on", false, NULL, true},
+	[MT6785_AFE_GPIO_VOW_DAT_OFF] = {"vow_dat_miso_off", false, NULL, true},
+	[MT6785_AFE_GPIO_VOW_DAT_ON] = {"vow_dat_miso_on", false, NULL, true},
+	[MT6785_AFE_GPIO_VOW_CLK_OFF] = {"vow_clk_miso_off", false, NULL, true},
+	[MT6785_AFE_GPIO_VOW_CLK_ON] = {"vow_clk_miso_on", false, NULL, true},
 	[MT6785_AFE_GPIO_DAT_MISO_CH34_OFF] = {"aud_dat_miso_ch34_off",
-					       false, NULL},
+					       false, NULL, true},
 	[MT6785_AFE_GPIO_DAT_MISO_CH34_ON] = {"aud_dat_miso_ch34_on",
-					      false, NULL},
+					      false, NULL, true},
 	[MT6785_AFE_GPIO_DAT_MOSI_CH34_OFF] = {"aud_dat_mosi_ch34_off",
-					       false, NULL},
+					       false, NULL, true},
 	[MT6785_AFE_GPIO_DAT_MOSI_CH34_ON] = {"aud_dat_mosi_ch34_on",
-					      false, NULL},
-	[MT6785_AFE_GPIO_CLK_MOSI_OFF] = {"aud_clk_mosi_off", false, NULL},
-	[MT6785_AFE_GPIO_CLK_MOSI_ON] = {"aud_clk_mosi_on", false, NULL},
+					      false, NULL, true},
+	[MT6785_AFE_GPIO_CLK_MOSI_OFF] = {"aud_clk_mosi_off", false, NULL, false},
+	[MT6785_AFE_GPIO_CLK_MOSI_ON] = {"aud_clk_mosi_on", false, NULL, false},
 };
 
 static DEFINE_MUTEX(gpio_request_mutex);
@@ -96,6 +97,8 @@ static int mt6785_afe_gpio_select(struct device *dev,
 	}
 
 	if (!aud_gpios[type].gpio_prepare) {
+		if (aud_gpios[type].optional)
+			return 0;
 		dev_warn(dev, "%s(), error, gpio type %d not prepared\n",
 			 __func__, type);
 		return -EIO;
@@ -129,18 +132,23 @@ int mt6785_afe_gpio_init(struct device *dev)
 							     aud_gpios[i].name);
 		if (IS_ERR(aud_gpios[i].gpioctrl)) {
 			ret = PTR_ERR(aud_gpios[i].gpioctrl);
-			if (!missing)
-				first_err = ret;
-			missing++;
+			if (aud_gpios[i].optional) {
+				dev_dbg(dev, "%s(), optional state %s absent: %d\n",
+					__func__, aud_gpios[i].name, ret);
+			} else {
+				if (!missing)
+					first_err = ret;
+				missing++;
+			}
 		} else {
 			aud_gpios[i].gpio_prepare = true;
 		}
 	}
 
-	/* One line, not a hidden dev_dbg: a missing state is a DT mistake. */
+	/* One line, not a hidden dev_dbg: a missing mandatory state is a DT mistake. */
 	if (missing)
-		dev_err(dev, "%s(), %d of %zu pinctrl states missing, first error %d\n",
-			__func__, missing, ARRAY_SIZE(aud_gpios), first_err);
+		dev_err(dev, "%s(), %d mandatory pinctrl states missing, first error %d\n",
+			__func__, missing, first_err);
 
 	mt6785_afe_gpio_select(dev, MT6785_AFE_GPIO_CLK_MOSI_ON);
 

@@ -89,6 +89,12 @@ SND_SOC_DAILINK_DEFS(primary_codec,
 						   "mt6359-snd-codec-aif1")),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(primary_codec_ch34,
+		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA_CH34")),
+		     DAILINK_COMP_ARRAY(COMP_CODEC("mt6359-sound",
+						   "mt6359-snd-codec-aif2")),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 /*
  * Voice calls: the modem's voice port is the AFE's second PCM interface (MD1 on
  * PCM 2 — "AFE_TO_MD1" is fed by "PCM 2 Playback" and "PCM 2 Capture" feeds
@@ -155,6 +161,7 @@ static const struct snd_soc_dapm_route mt6785_mt6359_routes[] = {
 	 */
 	{ "UL1", NULL, "ADDA Capture" },
 	{ "DL1", NULL, "ADDA Playback" },
+	{ "DL1", NULL, "ADDA CH34 Playback" },
 
 	/* the codec's analog outputs feed the two side paths */
 	{ "Headphone Jack", NULL, "Headphone L" },
@@ -419,6 +426,12 @@ static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
 		.ignore_suspend = 1,
 		.init = mt6785_mt6359_init,
 		SND_SOC_DAILINK_REG(primary_codec),
+	},
+	{
+		.name = "Primary Codec CH34",
+		.no_pcm = 1,
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(primary_codec_ch34),
 	},
 	{
 		.name = "Modem PCM 2",

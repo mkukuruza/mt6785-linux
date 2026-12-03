@@ -84,10 +84,12 @@ static const char * const aw87xxx_mode_name[AW87XXX_MODE_MAX] = {
  * @lock: serialises register and reset access
  */
 struct aw87xxx_profile {
-	u8 *pairs;
+	const u8 *pairs;
+	u8 *alloc_pairs;
 	unsigned int reg_num;
 	bool loaded;
 	bool requested;
+	bool is_builtin;
 	struct completion done;
 };
 
@@ -109,6 +111,44 @@ struct aw87xxx_fw_req {
 	enum aw87xxx_mode mode;
 	char name[AW87XXX_CFG_NAME_MAX];
 };
+
+static const u8 aw87xxx_pid59_ch0_off[] = {
+	0x01, 0x00,
+};
+
+static const u8 aw87xxx_pid59_ch0_music[] = {
+	0x69, 0xb7, 0x69, 0xb7, 0x02, 0x49, 0x03, 0xea,
+	0x04, 0x11, 0x05, 0x0c, 0x06, 0x4b, 0x07, 0x92,
+	0x08, 0x0b, 0x09, 0x08, 0x0a, 0x4b, 0x60, 0x16,
+	0x61, 0x20, 0x62, 0x01, 0x63, 0x0b, 0x64, 0xc5,
+	0x65, 0xa4, 0x66, 0x78, 0x67, 0xc4, 0x68, 0x90,
+	0x01, 0xf0,
+};
+
+static const u8 aw87xxx_pid59_ch1_off[] = {
+	0x01, 0x00, 0x01, 0x00,
+};
+
+static const u8 aw87xxx_pid59_ch1_music[] = {
+	0x70, 0x80, 0x01, 0x00, 0x01, 0x00, 0x02, 0x0c,
+	0x03, 0x05, 0x04, 0x05, 0x05, 0x0a, 0x06, 0x07,
+	0x07, 0xae, 0x08, 0x09, 0x09, 0x08, 0x0a, 0x4b,
+	0x61, 0xbb, 0x62, 0x80, 0x63, 0x29, 0x64, 0x58,
+	0x65, 0xcd, 0x66, 0x3c, 0x67, 0x3f, 0x68, 0x3f,
+	0x69, 0xdf, 0x01, 0x0d,
+};
+
+static void aw87xxx_seed_builtin(struct aw87xxx *priv, enum aw87xxx_mode mode,
+				 const u8 *pairs, size_t len)
+{
+	struct aw87xxx_profile *prof = &priv->profiles[mode];
+
+	prof->pairs = pairs;
+	prof->alloc_pairs = NULL;
+	prof->reg_num = len / 2;
+	prof->loaded = true;
+	prof->is_builtin = true;
+}
 
 static const char *aw87xxx_part_name(u8 chipid)
 {
@@ -293,7 +333,11 @@ static void aw87xxx_fw_cb(const struct firmware *fw, void *context)
 	u8 *copy;
 
 	if (!fw) {
-		dev_warn(priv->dev, "no async profile %s\n", req->name);
+		if (!priv->profiles[req->mode].is_builtin)
+			dev_warn(priv->dev, "no async profile %s\n", req->name);
+		else
+			dev_dbg(priv->dev, "no async profile %s, using built-in fallback\n",
+				req->name);
 		goto out;
 	}
 
@@ -305,10 +349,16 @@ static void aw87xxx_fw_cb(const struct firmware *fw, void *context)
 			if (priv->removed) {
 				kfree(copy);
 			} else {
-				kfree(priv->profiles[req->mode].pairs);
-				priv->profiles[req->mode].pairs = copy;
-				priv->profiles[req->mode].reg_num = reg_num;
-				priv->profiles[req->mode].loaded = true;
+				struct aw87xxx_profile *prof =
+					&priv->profiles[req->mode];
+
+				if (!prof->is_builtin)
+					kfree(prof->alloc_pairs);
+				prof->alloc_pairs = copy;
+				prof->pairs = copy;
+				prof->reg_num = reg_num;
+				prof->loaded = true;
+				prof->is_builtin = false;
 				if (priv->wanted_mode == req->mode)
 					aw87xxx_apply_cached(priv, req->mode);
 			}
@@ -455,6 +505,34 @@ static int aw87xxx_probe(struct i2c_client *client)
 	 * probe never blocks waiting on rootfs and DAPM never touches the VFS.
 	 */
 	aw87xxx_reset(priv);
+	if (priv->chipid == AW87XXX_CHIPID_59 && priv->channel <= 1) {
+		static const struct {
+			const u8 *off;
+			size_t off_len;
+			const u8 *music;
+			size_t music_len;
+		} pid59_builtins[2] = {
+			[0] = {
+				.off = aw87xxx_pid59_ch0_off,
+				.off_len = sizeof(aw87xxx_pid59_ch0_off),
+				.music = aw87xxx_pid59_ch0_music,
+				.music_len = sizeof(aw87xxx_pid59_ch0_music),
+			},
+			[1] = {
+				.off = aw87xxx_pid59_ch1_off,
+				.off_len = sizeof(aw87xxx_pid59_ch1_off),
+				.music = aw87xxx_pid59_ch1_music,
+				.music_len = sizeof(aw87xxx_pid59_ch1_music),
+			},
+		};
+
+		aw87xxx_seed_builtin(priv, AW87XXX_MODE_OFF,
+				     pid59_builtins[priv->channel].off,
+				     pid59_builtins[priv->channel].off_len);
+		aw87xxx_seed_builtin(priv, AW87XXX_MODE_MUSIC,
+				     pid59_builtins[priv->channel].music,
+				     pid59_builtins[priv->channel].music_len);
+	}
 	aw87xxx_request_profile_async(priv, AW87XXX_MODE_OFF);
 	aw87xxx_request_profile_async(priv, AW87XXX_MODE_MUSIC);
 
@@ -479,9 +557,12 @@ static void aw87xxx_remove(struct i2c_client *client)
 
 	mutex_lock(&priv->lock);
 	for (i = 0; i < AW87XXX_MODE_MAX; i++) {
-		kfree(priv->profiles[i].pairs);
+		if (!priv->profiles[i].is_builtin)
+			kfree(priv->profiles[i].alloc_pairs);
+		priv->profiles[i].alloc_pairs = NULL;
 		priv->profiles[i].pairs = NULL;
 		priv->profiles[i].loaded = false;
+		priv->profiles[i].is_builtin = false;
 	}
 	mutex_unlock(&priv->lock);
 }

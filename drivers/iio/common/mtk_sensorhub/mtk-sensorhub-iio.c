@@ -20,8 +20,7 @@
  */
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
-#include <linux/iio/triggered_buffer.h>
-#include <linux/iio/trigger_consumer.h>
+#include <linux/iio/kfifo_buf.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -213,7 +212,7 @@ int mtk_sh_iio_register(struct mtk_sh *sh)
 
 		indio->name = name;
 		indio->info = &mtk_sh_info;
-		indio->modes = INDIO_BUFFER_TRIGGERED;
+		indio->modes = INDIO_BUFFER_SOFTWARE;
 		indio->channels = priv->chans;
 		indio->num_channels = nchans;
 
@@ -223,8 +222,8 @@ int mtk_sh_iio_register(struct mtk_sh *sh)
 		 * does the same from the EC's data path,
 		 * cros_ec_sensors_core.c:200-208).
 		 */
-		ret = devm_iio_triggered_buffer_setup(sh->dev, indio, NULL, NULL,
-						      &mtk_sh_buffer_ops);
+		ret = devm_iio_kfifo_buffer_setup(sh->dev, indio,
+						  &mtk_sh_buffer_ops);
 		if (ret)
 			return ret;
 
@@ -250,7 +249,10 @@ void mtk_sh_iio_push(struct mtk_sh *sh, const struct mtk_sh_frame *frame)
 
 	for (i = 0; i < sh->num_sensors; i++) {
 		struct mtk_sh_sensor *sensor = &sh->sensors[i];
-		s32 sample[MTK_SH_MAX_CHANNELS] = { 0 };
+		struct {
+			s32 vals[MTK_SH_MAX_CHANNELS];
+			s64 ts __aligned(8);
+		} scan = {};
 		size_t words, w;
 
 		if (sensor->type != frame->type || !sensor->indio)
@@ -262,11 +264,11 @@ void mtk_sh_iio_push(struct mtk_sh *sh, const struct mtk_sh_frame *frame)
 		if (words > MTK_SH_MAX_CHANNELS)
 			words = MTK_SH_MAX_CHANNELS;
 		for (w = 0; w < words; w++)
-			sample[w] = (s32)get_unaligned_le32(frame->payload + 4 * w);
+			scan.vals[w] = (s32)get_unaligned_le32(frame->payload + 4 * w);
 		if (frame->type == MTK_SH_TYPE_PROXIMITY)
-			sample[0] = sample[0] ? 0 : 1;
+			scan.vals[0] = scan.vals[0] ? 0 : 1;
 
-		iio_push_to_buffers_with_timestamp(sensor->indio, sample,
+		iio_push_to_buffers_with_timestamp(sensor->indio, &scan,
 						   frame->timestamp);
 		return;
 	}

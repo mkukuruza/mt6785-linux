@@ -32,6 +32,7 @@
 #include <linux/mutex.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/remoteproc.h>
 #include <linux/remoteproc/mtk_scp.h>
 #include <linux/spinlock.h>
 
@@ -469,14 +470,22 @@ static int mtk_sh_probe(struct platform_device *pdev)
 	if (!sh->scp)
 		return -EPROBE_DEFER;
 
+	ret = rproc_boot(scp_get_rproc(sh->scp));
+	if (ret) {
+		scp_put(sh->scp);
+		return dev_err_probe(sh->dev, ret, "failed to boot SCP\n");
+	}
+
 	ret = mtk_sh_map_ring(sh);
 	if (ret)
-		return ret;
+		goto err_rproc_shutdown;
 
 	ret = scp_ipi_register(sh->scp, SCP_IPI_SENSOR, mtk_sh_ipi_handler, sh);
-	if (ret)
-		return dev_err_probe(sh->dev, ret, "cannot register IPI %d\n",
-				     SCP_IPI_SENSOR);
+	if (ret) {
+		dev_err_probe(sh->dev, ret, "cannot register IPI %d\n",
+			      SCP_IPI_SENSOR);
+		goto err_rproc_shutdown;
+	}
 	dev_info(sh->dev, "IPI %d registered\n", SCP_IPI_SENSOR);
 
 	ret = scp_ipi_register(sh->scp, SCP_IPI_CHRE, mtk_sh_chre_ipi_handler,
@@ -516,6 +525,9 @@ err_remove_debugfs:
 	scp_ipi_unregister(sh->scp, SCP_IPI_CHRE);
 err_unreg_sensor:
 	scp_ipi_unregister(sh->scp, SCP_IPI_SENSOR);
+err_rproc_shutdown:
+	rproc_shutdown(scp_get_rproc(sh->scp));
+	scp_put(sh->scp);
 	return ret;
 }
 
@@ -526,6 +538,8 @@ static void mtk_sh_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(sh->debugfs);
 	scp_ipi_unregister(sh->scp, SCP_IPI_CHRE);
 	scp_ipi_unregister(sh->scp, SCP_IPI_SENSOR);
+	rproc_shutdown(scp_get_rproc(sh->scp));
+	scp_put(sh->scp);
 }
 
 static const struct of_device_id mtk_sh_of_match[] = {

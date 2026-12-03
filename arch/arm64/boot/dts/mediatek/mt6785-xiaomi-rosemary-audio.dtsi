@@ -666,14 +666,14 @@
  */
 &mt6359codec {
 	/*
-	 * AIN0 (main mic) and AIN2 (top mic) are analog electret microphones (ACC = 1).
+	 * AIN0 (main mic) and AIN2 (top mic) are DC-coupled analog microphones (DCC = 3).
 	 * AIN1 (headset mic) is idle by default (0); DMIC is unused (dmic-mode = 0).
 	 * mt6359_parse_dt() reads these properties from pmic's audio-codec child node.
 	 */
 	mediatek,dmic-mode = <0>;
-	mediatek,mic-type-0 = <1>;
+	mediatek,mic-type-0 = <3>;
 	mediatek,mic-type-1 = <0>;
-	mediatek,mic-type-2 = <1>;
+	mediatek,mic-type-2 = <3>;
 };
 
 &{/} {

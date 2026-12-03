@@ -2902,6 +2902,8 @@ static int mt6359_sgen_ul_put(struct snd_kcontrol *kcontrol,
 	bool on = ucontrol->value.integer.value[0];
 
 	if (on) {
+		regmap_update_bits(priv->regmap, MT6359_AUDIO_TOP_CON0,
+				   PDN_AFE_TESTMODEL_CTL_MASK_SFT, 0);
 		/* sdm audio fifo clock power on */
 		regmap_write(priv->regmap, MT6359_AFUNC_AUD_CON2, 0x0006);
 		/* scrambler clock on enable */
@@ -2912,14 +2914,23 @@ static int mt6359_sgen_ul_put(struct snd_kcontrol *kcontrol,
 		regmap_write(priv->regmap, MT6359_AFUNC_AUD_CON2, 0x000b);
 
 		regmap_update_bits(priv->regmap, MT6359_AFE_SGEN_CFG0,
-				   0xff3f, 0x0000);
+				   0xff3f | SGEN_DAC_EN_CTL_MASK_SFT |
+				   SGEN_MUTE_SW_CTL_MASK_SFT,
+				   SGEN_DAC_EN_CTL_MASK_SFT);
 		regmap_update_bits(priv->regmap, MT6359_AFE_SGEN_CFG1,
 				   0xffff, 0x0001);
 	} else {
+		regmap_update_bits(priv->regmap, MT6359_AFE_SGEN_CFG0,
+				   SGEN_DAC_EN_CTL_MASK_SFT |
+				   SGEN_MUTE_SW_CTL_MASK_SFT,
+				   SGEN_MUTE_SW_CTL_MASK_SFT);
 		regmap_write(priv->regmap, MT6359_AFUNC_AUD_CON2, 0x0000);
 		regmap_write(priv->regmap, MT6359_AFUNC_AUD_CON0, 0xcba0);
 		regmap_update_bits(priv->regmap, MT6359_AFE_SGEN_CFG1,
 				   0xffff, 0x0000);
+		regmap_update_bits(priv->regmap, MT6359_AUDIO_TOP_CON0,
+				   PDN_AFE_TESTMODEL_CTL_MASK_SFT,
+				   PDN_AFE_TESTMODEL_CTL_MASK_SFT);
 	}
 
 	dev_info(priv->dev, "%s(), UL sine generator %s\n", __func__,

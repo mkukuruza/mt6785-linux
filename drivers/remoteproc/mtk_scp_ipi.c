@@ -177,6 +177,9 @@ int scp_ipi_send(struct mtk_scp *scp, u32 id, const void *buf, unsigned int len,
 	int ret;
 	const struct mtk_scp_sizes_data *scp_sizes;
 
+	if (WARN_ON(!send_obj))
+		return -ENODEV;
+
 	scp_sizes = scp->data->scp_sizes;
 
 	if (WARN_ON(id <= SCP_IPI_INIT) || WARN_ON(id >= SCP_IPI_MAX) ||

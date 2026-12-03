@@ -168,12 +168,41 @@ static int scp_elf_read_ipi_buf_addr(struct mtk_scp *scp,
 				     const struct firmware *fw,
 				     size_t *offset);
 
+static int scp_ipi_map_buf(struct mtk_scp *scp, size_t offset, bool clear)
+{
+	size_t buf_sz;
+	size_t share_buf_offset;
+	const struct mtk_scp_sizes_data *scp_sizes;
+
+	dev_info(scp->dev, "IPI buf addr %#010zx\n", offset);
+
+	scp_sizes = scp->data->scp_sizes;
+	share_buf_offset = (scp->data->ipi_buf_data_offset ?: sizeof(u32) * 2)
+		+ scp_sizes->ipi_share_buffer_size;
+
+	/* Make sure IPI buffer fits in the L2TCM range assigned to this core */
+	buf_sz = share_buf_offset * 2;
+	if (scp->sram_size < buf_sz + offset) {
+		dev_err(scp->dev, "IPI buffer does not fit in SRAM.\n");
+		return -EOVERFLOW;
+	}
+
+	scp->recv_buf = (struct mtk_share_obj __iomem *)
+			(scp->sram_base + offset);
+	scp->send_buf = (struct mtk_share_obj __iomem *)
+			(scp->sram_base + offset + share_buf_offset);
+	if (clear) {
+		memset_io(scp->recv_buf, 0, share_buf_offset);
+		memset_io(scp->send_buf, 0, share_buf_offset);
+	}
+
+	return 0;
+}
+
 static int scp_ipi_init(struct mtk_scp *scp, const struct firmware *fw)
 {
 	int ret;
-	size_t buf_sz, offset;
-	size_t share_buf_offset;
-	const struct mtk_scp_sizes_data *scp_sizes;
+	size_t offset;
 
 	/* read the ipi buf addr from FW itself first */
 	ret = scp_elf_read_ipi_buf_addr(scp, fw, &offset);
@@ -183,28 +212,8 @@ static int scp_ipi_init(struct mtk_scp *scp, const struct firmware *fw)
 		if (!offset)
 			return ret;
 	}
-	dev_info(scp->dev, "IPI buf addr %#010zx\n", offset);
 
-	/* Make sure IPI buffer fits in the L2TCM range assigned to this core */
-	buf_sz = sizeof(*scp->recv_buf) + sizeof(*scp->send_buf);
-
-	if (scp->sram_size < buf_sz + offset) {
-		dev_err(scp->dev, "IPI buffer does not fit in SRAM.\n");
-		return -EOVERFLOW;
-	}
-
-	scp_sizes = scp->data->scp_sizes;
-	scp->recv_buf = (struct mtk_share_obj __iomem *)
-			(scp->sram_base + offset);
-	share_buf_offset = sizeof(scp->recv_buf->id)
-		+ (scp->data->ipi_buf_data_offset ?: sizeof(u32) * 2)
-		+ scp_sizes->ipi_share_buffer_size;
-	scp->send_buf = (struct mtk_share_obj __iomem *)
-			(scp->sram_base + offset + share_buf_offset);
-	memset_io(scp->recv_buf, 0, share_buf_offset);
-	memset_io(scp->send_buf, 0, share_buf_offset);
-
-	return 0;
+	return scp_ipi_map_buf(scp, offset, true);
 }
 
 static void mt8183_scp_reset_assert(struct mtk_scp *scp)
@@ -885,6 +894,7 @@ static u32 mt6785_elf_dram_size(const struct firmware *fw, phys_addr_t base)
  */
 static void mt6785_scp_ipi_ack(struct mtk_scp *scp)
 {
+	writel(BIT(2), scp->cluster->reg_base + MT6785_SCP_GIPC_IN);
 	writel(1, scp->cluster->reg_base + MT8183_SCP_TO_SPM);
 }
 
@@ -1303,6 +1313,18 @@ leave:
 static int mtk_scp_attach(struct rproc *rproc)
 {
 	struct mtk_scp *scp = rproc->priv;
+	int ret;
+
+	ret = clk_enable(scp->clk);
+	if (ret) {
+		dev_err(scp->dev, "failed to enable clocks\n");
+		return ret;
+	}
+
+	ret = scp_ipi_map_buf(scp, scp->data->ipi_buf_offset, false);
+	clk_disable(scp->clk);
+	if (ret)
+		return ret;
 
 	dev_info(scp->dev, "attached to the SCP the loader started\n");
 	scp->run.signaled = true;
@@ -1325,7 +1347,9 @@ static int scp_parse_fw(struct rproc *rproc, const struct firmware *fw)
 	 * The IPI buffer address is read out of the firmware's ELF; the vendor's MTK image has no
 	 * ELF, so the SoC data's own offset is what the client uses.
 	 */
-	if (!scp->data->scp_mtk_image)
+	if (scp->data->scp_mtk_image)
+		ret = scp_ipi_map_buf(scp, scp->data->ipi_buf_offset, true);
+	else
 		ret = scp_ipi_init(scp, fw);
 	clk_disable(scp->clk);
 	return ret;

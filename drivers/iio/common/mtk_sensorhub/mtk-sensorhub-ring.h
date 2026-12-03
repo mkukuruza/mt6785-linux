@@ -33,6 +33,8 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 
+#define MTK_SH_DATA_UNIT_SIZE	44
+
 /* the ring's own header, SCP_sensorHub.h:264-270 */
 struct mtk_sh_ring {
 	u32 rp;
@@ -41,6 +43,15 @@ struct mtk_sh_ring {
 	u32 reserve;
 	u8 data[];
 } __packed;
+
+static inline u32 mtk_sh_ring_fifo_size(size_t region_size)
+{
+	if (region_size <= sizeof(struct mtk_sh_ring))
+		return 0;
+
+	return ((region_size - sizeof(struct mtk_sh_ring)) /
+		MTK_SH_DATA_UNIT_SIZE) * MTK_SH_DATA_UNIT_SIZE;
+}
 
 /* one frame, as far as the parser needs it */
 struct mtk_sh_frame {

@@ -100,6 +100,41 @@ struct mtk_sh_config_cmd {
 #define MTK_SH_SET_CUST_MAX_WORDS	12
 #define MTK_SH_SET_CUST_MAX_BYTES	(MTK_SH_SET_CUST_MAX_WORDS * 4)
 
+/* nanoHub / CHRE IPI_CHRE wire framing constants */
+#define MTK_SH_COMMS_SYNC		0x31
+#define MTK_SH_CMD_ACK			0x0
+#define MTK_SH_CMD_NACK			0x1
+#define MTK_SH_CMD_BUSY			0x2
+#define MTK_SH_CMD_WRITE		0x1091
+#define MTK_SH_CHRE_HDR_LEN		10
+#define MTK_SH_CHRE_CRC_LEN		4
+#define MTK_SH_CHRE_MIN_PKT_LEN		(MTK_SH_CHRE_HDR_LEN + MTK_SH_CHRE_CRC_LEN)
+#define MTK_SH_CHRE_CONFIG_PKT_LEN	34
+
+/* IPI_SENSOR notification events and ring frame actions */
+#define MTK_SH_NOTIFY_INIT_DONE		0
+#define MTK_SH_NOTIFY_FIFO_FULL		1
+#define MTK_SH_NOTIFY_DIRECT_PUSH	4
+#define MTK_SH_NOTIFY_MIN_LEN		8
+#define MTK_SH_DATA_ACTION		0
+#define MTK_SH_FLUSH_ACTION		1
+
+struct mtk_sh_notify {
+	u8 sensor_type;
+	u8 action;
+	u8 event;
+	u32 curr_wp;
+};
+
+u32 mtk_sh_nanohub_crc32(const u8 *buf, size_t len, u32 init);
+u32 mtk_sh_ns_to_chre_rate(u64 period_ns);
+int mtk_sh_encode_chre_config(u8 *buf, size_t size, u32 seq, u8 sensor_type,
+			      u8 cmd, u64 period_ns, u64 latency_ns, u16 flags);
+int mtk_sh_decode_chre_packet(const u8 *buf, size_t len, u32 *seq, u32 *reason,
+			      const u8 **payload, u8 *payload_len);
+int mtk_sh_decode_notify(const u8 *buf, size_t len,
+			 struct mtk_sh_notify *notify);
+
 int mtk_sh_encode_config_cmd(u8 *buf, size_t size, u8 sensor_type, u8 cmd,
 			     u32 rate, u64 latency, u16 flags);
 int mtk_sh_encode_activate(u8 *buf, size_t size, u8 sensor_type, bool enable);

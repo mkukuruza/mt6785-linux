@@ -20,26 +20,31 @@
  * the frames come in the next step, which is why every stage logs its own line:
  * on a trial that stalls, dmesg then says which of the three stopped.
  */
+#include <linux/completion.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/remoteproc/mtk_scp.h>
+#include <linux/spinlock.h>
 
 #include "mtk-sensorhub.h"
 
-/* the vendor's IPI id for the hub: enum ipi_id, scp_cm4.h:17-38 */
-#define MTK_SH_IPI_ID		8
-/* how long an ACK may take before the client gives up on that message */
-#define MTK_SH_ACK_TIMEOUT_MS	200
+/* how long an IPI_SENSOR SET_CONFIG ACK may take */
+#define MTK_SH_ACK_TIMEOUT_MS		200
+/* CHRE handshake timeouts and retry limit (nanohub/comms.c) */
+#define MTK_SH_CHRE_ACK_TIMEOUT_MS	10
+#define MTK_SH_CHRE_REPLY_TIMEOUT_MS	70
+#define MTK_SH_CHRE_MAX_RETRIES		10
 /* the ring the vendor reserves for the hub: SENS_MEM_ID, 1 MiB */
-#define MTK_SH_RING_MIN_SIZE	SZ_4K
+#define MTK_SH_RING_MIN_SIZE		SZ_4K
 
 static void mtk_sh_note_first_frame(struct mtk_sh *sh, u8 type)
 {
@@ -57,30 +62,36 @@ static void mtk_sh_note_first_frame(struct mtk_sh *sh, u8 type)
 static void mtk_sh_drain(struct mtk_sh *sh)
 {
 	struct mtk_sh_ring __iomem *hdr = sh->ring;
-	u32 rp = readl(&hdr->rp), wp = readl(&hdr->wp), size = readl(&hdr->size);
-	size_t len, pos = 0;
-	u32 next;
+	u8 __iomem *data = sh->ring + sizeof(struct mtk_sh_ring);
 	struct mtk_sh_frame frame;
+	u32 rp, wp, size, next;
+	size_t len, pos = 0;
 	int ret;
 
-	if (mtk_sh_ring_valid(rp, wp, size)) {
+	mutex_lock(&sh->lock);
+
+	rp = readl(&hdr->rp);
+	wp = readl(&hdr->wp);
+	size = readl(&hdr->size);
+
+	if (!size || size > sh->fifo_size || mtk_sh_ring_valid(rp, wp, size)) {
 		dev_warn_once(sh->dev, "firmware reported an unusable ring\n");
-		return;
+		goto out_unlock;
 	}
 
 	if (wp > rp) {
 		len = wp - rp;
+		memcpy_fromio(sh->buf, data + rp, len);
 	} else if (wp < rp) {
-		/* wrapped: take the tail now, the head on the next round */
-		len = size - rp;
+		size_t tail = size - rp;
+
+		len = tail + wp;
+		memcpy_fromio(sh->buf, data + rp, tail);
+		if (wp)
+			memcpy_fromio(sh->buf + tail, data, wp);
 	} else {
-		return;
+		goto out_unlock;
 	}
-
-	if (len > sh->ring_size)
-		len = sh->ring_size;
-
-	memcpy_fromio(sh->buf, sh->ring + rp, len);
 
 	while (pos < len) {
 		ret = mtk_sh_next_frame(sh->buf, len, pos, &frame, &next);
@@ -89,29 +100,73 @@ static void mtk_sh_drain(struct mtk_sh *sh)
 			dev_warn_ratelimited(sh->dev,
 					     "dropping the ring at %zu (%d)\n",
 					     pos, ret);
-			pos = (wp < rp) ? size : wp;
 			break;
 		}
 		pos = next;
+		if (frame.flush != MTK_SH_DATA_ACTION)
+			continue;
 		sh->frames++;
 		mtk_sh_note_first_frame(sh, frame.type);
 		mtk_sh_iio_push(sh, &frame);
 	}
 
-	if (pos >= len)
-		writel((wp < rp) ? 0 : wp, &hdr->rp);
-
+	writel(wp, &hdr->rp);
 	sh->last_wp = wp;
 	dev_dbg(sh->dev, "ring drained to %zu (rp %u wp %u, %u frames, %u errors)\n",
 		pos, rp, wp, sh->frames, sh->errors);
+
+out_unlock:
+	mutex_unlock(&sh->lock);
 }
 
 static void mtk_sh_ipi_handler(void *data, unsigned int len, void *priv)
 {
 	struct mtk_sh *sh = priv;
+	struct mtk_sh_notify notify;
+	int ret;
 
-	dev_dbg(sh->dev, "notify, %u bytes\n", len);
-	mtk_sh_drain(sh);
+	if (len >= 2 && ((const u8 *)data)[1] != MTK_SH_ACTION_NOTIFY)
+		return;
+
+	ret = mtk_sh_decode_notify(data, len, &notify);
+	if (ret) {
+		dev_warn_ratelimited(sh->dev, "invalid notify (%d, %u bytes)\n",
+				     ret, len);
+		return;
+	}
+
+	switch (notify.event) {
+	case MTK_SH_NOTIFY_INIT_DONE:
+		dev_info(sh->dev, "SCP sensorhub init done\n");
+		break;
+	case MTK_SH_NOTIFY_DIRECT_PUSH:
+	case MTK_SH_NOTIFY_FIFO_FULL:
+		mtk_sh_drain(sh);
+		break;
+	default:
+		dev_dbg(sh->dev, "notify event %u wp %u\n",
+			notify.event, notify.curr_wp);
+		break;
+	}
+}
+
+static void mtk_sh_chre_ipi_handler(void *data, unsigned int len, void *priv)
+{
+	struct mtk_sh *sh = priv;
+	unsigned long flags;
+
+	if (len > sizeof(sh->chre_rx_buf)) {
+		dev_warn_ratelimited(sh->dev, "CHRE RX truncated (%u > %zu)\n",
+				     len, sizeof(sh->chre_rx_buf));
+		len = sizeof(sh->chre_rx_buf);
+	}
+
+	spin_lock_irqsave(&sh->chre_rx_lock, flags);
+	memcpy(sh->chre_rx_buf, data, len);
+	sh->chre_rx_len = len;
+	spin_unlock_irqrestore(&sh->chre_rx_lock, flags);
+
+	complete(&sh->chre_rx_comp);
 }
 
 int mtk_sh_send(struct mtk_sh *sh, const u8 *msg, int len, const char *what)
@@ -121,7 +176,7 @@ int mtk_sh_send(struct mtk_sh *sh, const u8 *msg, int len, const char *what)
 	if (len < 0)
 		return len;
 
-	ret = scp_ipi_send(sh->scp, MTK_SH_IPI_ID, msg, len,
+	ret = scp_ipi_send(sh->scp, SCP_IPI_SENSOR, msg, len,
 			   MTK_SH_ACK_TIMEOUT_MS);
 	if (ret)
 		dev_warn(sh->dev, "%s: ipi_send failed %d\n", what, ret);
@@ -131,49 +186,185 @@ int mtk_sh_send(struct mtk_sh *sh, const u8 *msg, int len, const char *what)
 	return ret;
 }
 
-static int mtk_sh_set_config(struct mtk_sh *sh, u8 type)
+static int mtk_sh_set_config(struct mtk_sh *sh)
 {
 	u8 msg[MTK_SH_SET_CONFIG_LEN];
 	int len;
 
-	len = mtk_sh_encode_set_config(msg, sizeof(msg), type,
-				       (u32)sh->ring_phys, (u32)sh->ring_size,
+	len = mtk_sh_encode_set_config(msg, sizeof(msg), 0,
+				       (u32)sh->ring_phys, sh->fifo_size,
 				       0, ktime_get_ns());
 	return mtk_sh_send(sh, msg, len, "SET_CONFIG");
 }
 
-int mtk_sh_activate(struct mtk_sh *sh, u8 type, bool enable)
+static int mtk_sh_chre_read_and_ack(struct mtk_sh *sh, u8 *rx_buf,
+				    size_t max_len, unsigned int *rx_len)
 {
-	u8 msg[MTK_SH_ACTIVATE_LEN];
-	int len;
+	unsigned long flags;
+	unsigned int len;
+	__le32 got_size;
 
-	len = mtk_sh_encode_activate(msg, sizeof(msg), type, enable);
-	return mtk_sh_send(sh, msg, len, enable ? "ACTIVATE on" : "ACTIVATE off");
+	spin_lock_irqsave(&sh->chre_rx_lock, flags);
+	len = min_t(unsigned int, sh->chre_rx_len, max_len);
+	memcpy(rx_buf, sh->chre_rx_buf, len);
+	spin_unlock_irqrestore(&sh->chre_rx_lock, flags);
+
+	/* Rearm completion before ringing IPI_CHREX so fast replies are never missed. */
+	reinit_completion(&sh->chre_rx_comp);
+	got_size = cpu_to_le32(len);
+	*rx_len = len;
+
+	return scp_ipi_send(sh->scp, SCP_IPI_CHREX, &got_size,
+			    sizeof(got_size), 0);
 }
 
-int mtk_sh_set_delay(struct mtk_sh *sh, u8 type, u32 delay_ms)
+static int mtk_sh_chre_write_locked(struct mtk_sh *sh, const u8 *pkt,
+				    size_t len, u32 seq)
 {
-	u8 msg[MTK_SH_SET_DELAY_LEN];
-	int len;
+	u8 rx_buf[sizeof(sh->chre_rx_buf)];
+	const u8 *payload;
+	unsigned int rx_len;
+	u32 rx_seq, reason;
+	u8 payload_len;
+	int attempt, ret = -EIO;
 
-	len = mtk_sh_encode_set_delay(msg, sizeof(msg), type, delay_ms);
-	return mtk_sh_send(sh, msg, len, "SET_DELAY");
+	for (attempt = 0; attempt < MTK_SH_CHRE_MAX_RETRIES; attempt++) {
+		reinit_completion(&sh->chre_rx_comp);
+		ret = scp_ipi_send(sh->scp, SCP_IPI_CHRE, pkt, len, 0);
+		if (ret)
+			return ret;
+
+		if (!wait_for_completion_timeout(&sh->chre_rx_comp,
+				msecs_to_jiffies(MTK_SH_CHRE_ACK_TIMEOUT_MS)))
+			return -ETIMEDOUT;
+
+		ret = mtk_sh_chre_read_and_ack(sh, rx_buf, sizeof(rx_buf),
+					       &rx_len);
+		if (ret)
+			return ret;
+
+		ret = mtk_sh_decode_chre_packet(rx_buf, rx_len, &rx_seq,
+						&reason, &payload, &payload_len);
+		if (ret)
+			return ret;
+		if (rx_seq != seq)
+			return -EBADMSG;
+
+		if (reason == MTK_SH_CMD_NACK) {
+			udelay(10);
+			ret = -EIO;
+			continue;
+		}
+		if (reason == MTK_SH_CMD_BUSY) {
+			usleep_range(100000, 200000);
+			ret = -EBUSY;
+			continue;
+		}
+		if (reason != MTK_SH_CMD_ACK)
+			return -EPROTO;
+
+		if (!wait_for_completion_timeout(&sh->chre_rx_comp,
+				msecs_to_jiffies(MTK_SH_CHRE_REPLY_TIMEOUT_MS)))
+			return -ETIMEDOUT;
+
+		ret = mtk_sh_chre_read_and_ack(sh, rx_buf, sizeof(rx_buf),
+					       &rx_len);
+		if (ret)
+			return ret;
+
+		ret = mtk_sh_decode_chre_packet(rx_buf, rx_len, &rx_seq,
+						&reason, &payload, &payload_len);
+		if (ret)
+			return ret;
+		if (rx_seq != seq || payload_len < 1 || !payload)
+			return -EBADMSG;
+
+		return payload[0] == 1 ? 0 : -EIO;
+	}
+
+	return ret;
+}
+
+int mtk_sh_chre_write(struct mtk_sh *sh, const u8 *pkt, size_t len, u32 seq)
+{
+	int ret;
+
+	mutex_lock(&sh->tx_lock);
+	ret = mtk_sh_chre_write_locked(sh, pkt, len, seq);
+	mutex_unlock(&sh->tx_lock);
+
+	return ret;
+}
+
+int mtk_sh_dvfs_vote(struct mtk_sh *sh, bool enable)
+{
+	u32 zero = 0;
+	int ret;
+
+	if (!enable)
+		return 0;
+
+	ret = scp_ipi_send(sh->scp, SCP_IPI_DVFS_SET_FREQ, &zero,
+			   sizeof(zero), 0);
+	if (ret)
+		dev_warn(sh->dev, "DVFS vote failed: %d\n", ret);
+	else
+		dev_dbg(sh->dev, "DVFS vote sent\n");
+
+	return ret;
+}
+
+int mtk_sh_chre_config(struct mtk_sh *sh, u8 type, bool enable,
+		       u64 period_ns, u64 latency_ns)
+{
+	u8 pkt[MTK_SH_CHRE_CONFIG_PKT_LEN];
+	u8 cmd = enable ? MTK_SH_CFG_ENABLE : MTK_SH_CFG_DISABLE;
+	u32 seq;
+	int len, ret;
+
+	if (type >= MTK_SH_TYPE_MAX)
+		return -EINVAL;
+
+	mutex_lock(&sh->tx_lock);
+
+	if (enable && !sh->active_mask) {
+		ret = mtk_sh_dvfs_vote(sh, true);
+		if (ret)
+			goto out_unlock;
+	}
+
+	seq = ++sh->chre_seq;
+	len = mtk_sh_encode_chre_config(pkt, sizeof(pkt), seq, type, cmd,
+					enable ? period_ns : 0,
+					enable ? latency_ns : 0, 0);
+	if (len < 0) {
+		ret = len;
+		goto out_unlock;
+	}
+
+	ret = mtk_sh_chre_write_locked(sh, pkt, len, seq);
+	if (ret)
+		goto out_unlock;
+
+	if (enable) {
+		sh->active_mask |= BIT(type);
+	} else {
+		sh->active_mask &= ~BIT(type);
+		if (!sh->active_mask)
+			mtk_sh_dvfs_vote(sh, false);
+	}
+
+out_unlock:
+	mutex_unlock(&sh->tx_lock);
+	return ret;
 }
 
 /*
- * The sensors this board has, from the firmware's own strings: icm40607 (accel
- * and gyro), akm09918 (magnetometer), tsl2540 (light and proximity). The type
- * numbers are MediaTek's SENSOR_TYPE_* from the vendor's hwmsensor.h - branch
- * rosemary-r-oss of MiCode/Xiaomi_Kernel_OpenSource, commit
- * 7094834e4fca19af2ca43a752debf95c0022b949, lines 30-37 - which follow Android's
- * numbering; mtk-sensorhub-ring.h carries them with the same citation.
+ * Stage 1 sensorhub scope: ICM-40607 accelerometer and gyroscope.
  */
 static struct mtk_sh_sensor mtk_sh_sensors[] = {
 	{ "accel", MTK_SH_TYPE_ACCEL, 50 },
 	{ "gyro", MTK_SH_TYPE_GYRO, 50 },
-	{ "mag", MTK_SH_TYPE_MAG, 10 },
-	{ "als", MTK_SH_TYPE_LIGHT, 5 },
-	{ "ps", MTK_SH_TYPE_PROXIMITY, 5 },
 };
 
 static int mtk_sh_debugfs_show(struct seq_file *s, void *unused)
@@ -181,29 +372,26 @@ static int mtk_sh_debugfs_show(struct seq_file *s, void *unused)
 	struct mtk_sh *sh = s->private;
 	struct mtk_sh_ring __iomem *hdr = sh->ring;
 
-	seq_printf(s, "ring phys %pa size %zu\n", &sh->ring_phys, sh->ring_size);
+	seq_printf(s, "ring phys %pa size %zu fifo %u\n",
+		   &sh->ring_phys, sh->ring_size, sh->fifo_size);
 	seq_printf(s, "rp %u wp %u size %u last_wp %u\n",
 		   readl(&hdr->rp), readl(&hdr->wp), readl(&hdr->size),
 		   sh->last_wp);
-	seq_printf(s, "frames %u errors %u\n", sh->frames, sh->errors);
+	seq_printf(s, "frames %u errors %u active 0x%x\n",
+		   sh->frames, sh->errors, sh->active_mask);
 
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mtk_sh_debugfs);
 
-static int mtk_sh_map_ring(struct mtk_sh *sh, struct platform_device *pdev)
+static int mtk_sh_map_ring(struct mtk_sh *sh)
 {
-	struct device_node *np;
+	struct mtk_sh_ring __iomem *hdr;
 	struct resource res;
+	u32 fifo_size;
 	int ret;
 
-	np = of_parse_phandle(sh->dev->of_node, "memory-region", 0);
-	if (!np)
-		return dev_err_probe(sh->dev, -EINVAL,
-				     "no memory-region for the sample ring\n");
-
-	ret = of_address_to_resource(np, 0, &res);
-	of_node_put(np);
+	ret = of_reserved_mem_region_to_resource(sh->dev->of_node, 0, &res);
 	if (ret)
 		return dev_err_probe(sh->dev, ret, "cannot read the ring's region\n");
 
@@ -212,7 +400,12 @@ static int mtk_sh_map_ring(struct mtk_sh *sh, struct platform_device *pdev)
 		return dev_err_probe(sh->dev, -EINVAL, "ring too small: %zu\n",
 				     sh->ring_size);
 
-	sh->buf = devm_kzalloc(sh->dev, sh->ring_size, GFP_KERNEL);
+	fifo_size = mtk_sh_ring_fifo_size(sh->ring_size);
+	if (!fifo_size)
+		return dev_err_probe(sh->dev, -EINVAL, "invalid ring fifo size\n");
+
+	sh->fifo_size = fifo_size;
+	sh->buf = devm_kzalloc(sh->dev, sh->fifo_size, GFP_KERNEL);
 	if (!sh->buf)
 		return -ENOMEM;
 
@@ -222,12 +415,13 @@ static int mtk_sh_map_ring(struct mtk_sh *sh, struct platform_device *pdev)
 		return dev_err_probe(sh->dev, -ENOMEM, "cannot map the ring\n");
 
 	/* a ring left over from a previous boot may hold stale pointers */
-	writel(0, &((struct mtk_sh_ring __iomem *)sh->ring)->rp);
-	writel(0, &((struct mtk_sh_ring __iomem *)sh->ring)->wp);
-	writel(sh->ring_size, &((struct mtk_sh_ring __iomem *)sh->ring)->size);
+	hdr = sh->ring;
+	writel(0, &hdr->rp);
+	writel(0, &hdr->wp);
+	writel(sh->fifo_size, &hdr->size);
 
-	dev_info(sh->dev, "ring mapped: %pa, %zu bytes\n", &sh->ring_phys,
-		 sh->ring_size);
+	dev_info(sh->dev, "ring mapped: %pa, %zu bytes (fifo %u)\n",
+		 &sh->ring_phys, sh->ring_size, sh->fifo_size);
 
 	return 0;
 }
@@ -267,41 +461,62 @@ static int mtk_sh_probe(struct platform_device *pdev)
 	sh->sensors = mtk_sh_sensors;
 	sh->num_sensors = ARRAY_SIZE(mtk_sh_sensors);
 	mutex_init(&sh->lock);
+	mutex_init(&sh->tx_lock);
+	spin_lock_init(&sh->chre_rx_lock);
+	init_completion(&sh->chre_rx_comp);
 
 	sh->scp = scp_get(pdev);
 	if (!sh->scp)
 		return -EPROBE_DEFER;
 
-	ret = mtk_sh_map_ring(sh, pdev);
+	ret = mtk_sh_map_ring(sh);
 	if (ret)
 		return ret;
 
-	ret = scp_ipi_register(sh->scp, MTK_SH_IPI_ID, mtk_sh_ipi_handler, sh);
+	ret = scp_ipi_register(sh->scp, SCP_IPI_SENSOR, mtk_sh_ipi_handler, sh);
+	if (ret)
+		return dev_err_probe(sh->dev, ret, "cannot register IPI %d\n",
+				     SCP_IPI_SENSOR);
+	dev_info(sh->dev, "IPI %d registered\n", SCP_IPI_SENSOR);
+
+	ret = scp_ipi_register(sh->scp, SCP_IPI_CHRE, mtk_sh_chre_ipi_handler,
+			       sh);
 	if (ret) {
 		dev_err_probe(sh->dev, ret, "cannot register IPI %d\n",
-			      MTK_SH_IPI_ID);
-		return ret;
+			      SCP_IPI_CHRE);
+		goto err_unreg_sensor;
 	}
-	dev_info(sh->dev, "IPI %d registered\n", MTK_SH_IPI_ID);
+	dev_info(sh->dev, "IPI %d registered\n", SCP_IPI_CHRE);
 
 	sh->debugfs = debugfs_create_dir(dev_name(sh->dev), NULL);
 	debugfs_create_file("ring", 0444, sh->debugfs, sh, &mtk_sh_debugfs_fops);
 
 	platform_set_drvdata(pdev, sh);
 
-	/* the ring is handed to the firmware once, before any sensor is used */
-	for (i = 0; i < sh->num_sensors; i++) {
-		ret = mtk_sh_set_config(sh, sh->sensors[i].type);
-		if (ret)
-			return ret;
+	/* announce the DRAM FIFO once before any sensor is used */
+	ret = mtk_sh_set_config(sh);
+	if (ret)
+		goto err_remove_debugfs;
+
+	for (i = 0; i < sh->num_sensors; i++)
 		mtk_sh_replay_calibration(sh, &sh->sensors[i]);
-	}
 
 	/*
-	 * The IIO devices are what the user sees; each sensor is activated when
-	 * its buffer is enabled, so nothing is switched on at probe.
+	 * The IIO devices are what the user sees; each sensor is enabled via
+	 * CHRE ConfigCmd when its buffer is enabled, so nothing samples at probe.
 	 */
-	return mtk_sh_iio_register(sh);
+	ret = mtk_sh_iio_register(sh);
+	if (ret)
+		goto err_remove_debugfs;
+
+	return 0;
+
+err_remove_debugfs:
+	debugfs_remove_recursive(sh->debugfs);
+	scp_ipi_unregister(sh->scp, SCP_IPI_CHRE);
+err_unreg_sensor:
+	scp_ipi_unregister(sh->scp, SCP_IPI_SENSOR);
+	return ret;
 }
 
 static void mtk_sh_remove(struct platform_device *pdev)
@@ -309,7 +524,8 @@ static void mtk_sh_remove(struct platform_device *pdev)
 	struct mtk_sh *sh = platform_get_drvdata(pdev);
 
 	debugfs_remove_recursive(sh->debugfs);
-	scp_ipi_unregister(sh->scp, MTK_SH_IPI_ID);
+	scp_ipi_unregister(sh->scp, SCP_IPI_CHRE);
+	scp_ipi_unregister(sh->scp, SCP_IPI_SENSOR);
 }
 
 static const struct of_device_id mtk_sh_of_match[] = {

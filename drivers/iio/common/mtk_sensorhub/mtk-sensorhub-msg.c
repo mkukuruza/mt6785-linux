@@ -7,12 +7,63 @@
  * encoders write little-endian explicitly: the same buffers then also work from
  * a big-endian host and can be checked byte by byte in a test.
  */
+#include <linux/math64.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
 #include "mtk-sensorhub-msg.h"
 
 #define MTK_SH_HDR_LEN	4	/* sensorType, action, errCode/event, reserve */
+
+/*
+ * Unreflected MSB-first CRC-32/MPEG-2 nibble table (polynomial 0x04C11DB7)
+ * matching nanoHub comms.c.
+ */
+static const u32 mtk_sh_crc_table[16] = {
+	0x00000000, 0x04C11DB7, 0x09823B6E, 0x0D4326D9,
+	0x130476DC, 0x17C56B6B, 0x1A864DB2, 0x1E475005,
+	0x2608EDB8, 0x22C9F00F, 0x2F8AD6D6, 0x2B4BCB61,
+	0x350C9B64, 0x31CD86D3, 0x3C8EA00A, 0x384FBDBD,
+};
+
+static u32 mtk_sh_crc32_word(u32 crc, u32 word)
+{
+	int i;
+
+	crc ^= word;
+	for (i = 0; i < 8; i++)
+		crc = (crc << 4) ^ mtk_sh_crc_table[crc >> 28];
+
+	return crc;
+}
+
+u32 mtk_sh_nanohub_crc32(const u8 *buf, size_t len, u32 init)
+{
+	u32 crc = init;
+	size_t i;
+
+	for (i = 0; i + 4 <= len; i += 4)
+		crc = mtk_sh_crc32_word(crc, get_unaligned_le32(buf + i));
+
+	if (i < len) {
+		u32 word = 0;
+		size_t j;
+
+		for (j = 0; j < len - i; j++)
+			word |= (u32)buf[i + j] << (j * 8);
+		crc = mtk_sh_crc32_word(crc, word);
+	}
+
+	return crc;
+}
+
+u32 mtk_sh_ns_to_chre_rate(u64 period_ns)
+{
+	if (!period_ns)
+		return 0;
+
+	return div64_u64(1024000000000ULL, period_ns);
+}
 
 static int mtk_sh_check(u8 *buf, size_t size, size_t need)
 {
@@ -142,4 +193,88 @@ int mtk_sh_build_set_cust(u8 *buf, size_t size, u8 sensor_type,
 
 	return mtk_sh_encode_set_cust(buf, size, sensor_type,
 				      MTK_SH_CUST_SET_CALI, words, nwords);
+}
+
+int mtk_sh_encode_chre_config(u8 *buf, size_t size, u32 seq, u8 sensor_type,
+			      u8 cmd, u64 period_ns, u64 latency_ns, u16 flags)
+{
+	const size_t body_len = MTK_SH_CHRE_HDR_LEN +
+				sizeof(struct mtk_sh_config_cmd);
+	u32 crc;
+	int ret;
+
+	ret = mtk_sh_check(buf, size, MTK_SH_CHRE_CONFIG_PKT_LEN);
+	if (ret)
+		return ret;
+
+	buf[0] = MTK_SH_COMMS_SYNC;
+	put_unaligned_le32(seq, buf + 1);
+	put_unaligned_le32(MTK_SH_CMD_WRITE, buf + 5);
+	buf[9] = sizeof(struct mtk_sh_config_cmd);
+
+	ret = mtk_sh_encode_config_cmd(buf + MTK_SH_CHRE_HDR_LEN,
+				       size - MTK_SH_CHRE_HDR_LEN,
+				       sensor_type, cmd,
+				       mtk_sh_ns_to_chre_rate(period_ns),
+				       latency_ns, flags);
+	if (ret < 0)
+		return ret;
+
+	crc = mtk_sh_nanohub_crc32(buf, body_len, ~0U);
+	put_unaligned_le32(crc, buf + body_len);
+
+	return MTK_SH_CHRE_CONFIG_PKT_LEN;
+}
+
+int mtk_sh_decode_chre_packet(const u8 *buf, size_t len, u32 *seq, u32 *reason,
+			      const u8 **payload, u8 *payload_len)
+{
+	u32 calc_crc, pkt_crc;
+	u8 plen;
+
+	if (!buf || len < MTK_SH_CHRE_MIN_PKT_LEN)
+		return -EBADMSG;
+
+	if (buf[0] != MTK_SH_COMMS_SYNC)
+		return -EBADMSG;
+
+	plen = buf[9];
+	if (len != (size_t)MTK_SH_CHRE_MIN_PKT_LEN + plen)
+		return -EBADMSG;
+
+	calc_crc = mtk_sh_nanohub_crc32(buf, MTK_SH_CHRE_HDR_LEN + plen, ~0U);
+	pkt_crc = get_unaligned_le32(buf + MTK_SH_CHRE_HDR_LEN + plen);
+	if (calc_crc != pkt_crc)
+		return -EBADMSG;
+
+	if (seq)
+		*seq = get_unaligned_le32(buf + 1);
+	if (reason)
+		*reason = get_unaligned_le32(buf + 5);
+	if (payload)
+		*payload = plen ? (buf + MTK_SH_CHRE_HDR_LEN) : NULL;
+	if (payload_len)
+		*payload_len = plen;
+
+	return 0;
+}
+
+int mtk_sh_decode_notify(const u8 *buf, size_t len,
+			 struct mtk_sh_notify *notify)
+{
+	if (!buf || !notify)
+		return -EINVAL;
+
+	if (len < MTK_SH_NOTIFY_MIN_LEN)
+		return -EBADMSG;
+
+	notify->sensor_type = buf[0];
+	notify->action = buf[1];
+	notify->event = buf[2];
+	notify->curr_wp = get_unaligned_le32(buf + 4);
+
+	if (notify->action != MTK_SH_ACTION_NOTIFY)
+		return -EBADMSG;
+
+	return 0;
 }

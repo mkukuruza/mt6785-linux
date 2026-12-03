@@ -22,8 +22,10 @@
 #include <linux/iio/iio.h>
 #include <linux/iio/triggered_buffer.h>
 #include <linux/iio/trigger_consumer.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/time64.h>
 #include <linux/unaligned.h>
 
 #include "mtk-sensorhub.h"
@@ -73,20 +75,20 @@ static int mtk_sh_write_raw(struct iio_dev *indio_dev,
 {
 	struct mtk_sh_iio *priv = iio_priv(indio_dev);
 	struct mtk_sh *sh = priv->sh;
-	u32 delay_ms;
+	u64 period_ns;
 
 	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
 		return -EINVAL;
 	if (val <= 0)
 		return -EINVAL;
 
-	/* the hub takes a period in milliseconds, the way SET_DELAY carries it */
-	delay_ms = DIV_ROUND_CLOSEST_ULL(1000000000ULL, (u64)val * 1000000ULL);
-	if (!delay_ms)
-		delay_ms = 1;
-
+	period_ns = div_u64(NSEC_PER_SEC, val);
 	priv->sensor->rate_hz = val;
-	return mtk_sh_set_delay(sh, priv->sensor->type, delay_ms);
+
+	if (!iio_buffer_enabled(indio_dev))
+		return 0;
+
+	return mtk_sh_chre_config(sh, priv->sensor->type, true, period_ns, 0);
 }
 
 static const struct iio_info mtk_sh_info = {
@@ -96,30 +98,24 @@ static const struct iio_info mtk_sh_info = {
 
 /*
  * The hub only samples what is enabled, so the buffer is the switch: preenable
- * ACTIVATEs the sensor (SCP_sensorHub.h:296-304) and sets its first period,
- * postdisable ACTIVATEs it off. Both run from the process context of the
- * buffer's ioctls, so the IPI's wait is fine here.
+ * sends CHRE ConfigCmd ENABLE (with DVFS vote on 0->1 transition) and
+ * postdisable sends ConfigCmd DISABLE. Both run from process context.
  */
 static int mtk_sh_buffer_preenable(struct iio_dev *indio_dev)
 {
 	struct mtk_sh_iio *priv = iio_priv(indio_dev);
-	int ret;
+	u32 rate_hz = priv->sensor->rate_hz ? priv->sensor->rate_hz : 50;
+	u64 period_ns = div_u64(NSEC_PER_SEC, rate_hz);
 
-	ret = mtk_sh_activate(priv->sh, priv->sensor->type, true);
-	if (ret)
-		return ret;
-
-	return mtk_sh_set_delay(priv->sh, priv->sensor->type,
-				DIV_ROUND_CLOSEST_ULL(1000000000ULL,
-						      (u64)priv->sensor->rate_hz
-						      * 1000000ULL));
+	return mtk_sh_chre_config(priv->sh, priv->sensor->type, true,
+				  period_ns, 0);
 }
 
 static int mtk_sh_buffer_postdisable(struct iio_dev *indio_dev)
 {
 	struct mtk_sh_iio *priv = iio_priv(indio_dev);
 
-	return mtk_sh_activate(priv->sh, priv->sensor->type, false);
+	return mtk_sh_chre_config(priv->sh, priv->sensor->type, false, 0, 0);
 }
 
 static const struct iio_buffer_setup_ops mtk_sh_buffer_ops = {

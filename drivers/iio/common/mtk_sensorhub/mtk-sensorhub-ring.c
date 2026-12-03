@@ -65,12 +65,12 @@ int mtk_sh_next_frame(const u8 *buf, size_t buf_size, u32 pos,
 	if (pos >= buf_size)
 		return -EINVAL;
 
-	if (buf_size - pos < MTK_SH_FRAME_HDR_SIZE)
+	if (buf_size - pos < MTK_SH_DATA_UNIT_SIZE)
 		return -EBADMSG;
 
 	type = p[0];
 	frame_size = mtk_sh_frame_size(type);
-	if (!frame_size || frame_size > buf_size - pos)
+	if (!frame_size)
 		return -EBADMSG;
 
 	frame->type = type;
@@ -78,7 +78,7 @@ int mtk_sh_next_frame(const u8 *buf, size_t buf_size, u32 pos,
 	frame->timestamp = get_unaligned_le64(p + MTK_SH_HEADER_SIZE);
 	frame->payload = p + MTK_SH_FRAME_HDR_SIZE;
 	frame->payload_len = frame_size - MTK_SH_FRAME_HDR_SIZE;
-	*next = pos + frame_size;
+	*next = pos + MTK_SH_DATA_UNIT_SIZE;
 
 	return 0;
 }

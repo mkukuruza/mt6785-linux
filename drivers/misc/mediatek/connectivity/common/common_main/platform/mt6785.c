@@ -40,6 +40,7 @@
 #include <linux/delay.h>
 #include <linux/regmap.h>
 #include <linux/memblock.h>
+#include <linux/errno.h>
 #include <linux/platform_device.h>
 #include "connsys_debug_utility.h"
 #ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
@@ -94,7 +95,7 @@
 */
 static INT32 consys_clock_buffer_ctrl(MTK_WCN_BOOL enable);
 static VOID consys_power_snapshot(const char *tag);
-static VOID consys_hw_reset_bit_set(MTK_WCN_BOOL enable);
+static INT32 consys_hw_reset_bit_set(MTK_WCN_BOOL enable);
 static VOID consys_hw_spm_clk_gating_enable(VOID);
 static INT32 consys_hw_power_ctrl(MTK_WCN_BOOL enable);
 static INT32 consys_ahb_clock_ctrl(MTK_WCN_BOOL enable);
@@ -657,14 +658,14 @@ static VOID consys_power_snapshot(const char *tag)
 			CONSYS_REG_READ(conn_reg.mcu_base + 0x16c));
 }
 
-static VOID consys_hw_reset_bit_set(MTK_WCN_BOOL enable)
+static INT32 consys_hw_reset_bit_set(MTK_WCN_BOOL enable)
 {
 	UINT32 consys_ver_id = 0;
 	UINT32 cnt = 0;
 
 	if ((conn_reg.ap_rgu_base == 0) || (conn_reg.mcu_base == 0) ||
 			(conn_reg.mcu_conn_hif_on_base == 0))
-		return;
+		return -ENODEV;
 
 	if (enable) {
 		/*3.assert CONNSYS CPU SW reset  0x10007018 "[12]=1'b1  [31:24]=8'h88 (key)" */
@@ -675,68 +676,76 @@ static VOID consys_hw_reset_bit_set(MTK_WCN_BOOL enable)
 		/*
 		 * The value the MCU leaves in 0x18002600 before its reset is
 		 * asserted is the state it was in, so read it here as well as after
-		 * the reset. Lead note 7 asks for the same register on every
-		 * power-on, the first (working) one included, to tell "the MCU
-		 * never ran" from "the MCU ran and later stopped".
+		 * the reset to tell "the MCU never ran" from "the MCU ran and
+		 * later stopped".
 		 */
 		consys_power_snapshot("before MCU reset");
-		WMT_PLAT_PR_ERR("MCU state before reset: 0x18002600=0x%x, 0x18004154=0x%x\n",
-				CONSYS_REG_READ(conn_reg.mcu_base + 0x600),
-				conn_reg.mcu_conn_hif_pdma_base ?
-				CONSYS_REG_READ(conn_reg.mcu_conn_hif_pdma_base +
-					CONSYS_HIF_PDMA_AXI_RREADY) : 0);
-	} else {
-		/*16.deassert CONNSYS CPU SW reset 0x10007018 "[12]=1'b0 [31:24] =8'h88 (key)" */
-		CONSYS_REG_WRITE(conn_reg.ap_rgu_base + CONSYS_CPU_SW_RST_OFFSET,
-				(CONSYS_REG_READ(conn_reg.ap_rgu_base + CONSYS_CPU_SW_RST_OFFSET) &
-				 ~CONSYS_CPU_SW_RST_BIT) | CONSYS_CPU_SW_RST_CTRL_KEY);
-
-		consys_ver_id = CONSYS_REG_READ(conn_reg.mcu_base + 0x600);
-		while (consys_ver_id != 0x1D1E) {
-			if (cnt > 10)
-				break;
-			consys_ver_id = CONSYS_REG_READ(conn_reg.mcu_base + 0x600);
-			WMT_PLAT_PR_DBG("0x18002600(0x%x)\n", consys_ver_id);
-			WMT_PLAT_PR_DBG("0x1800216c(0x%x)\n",
-					CONSYS_REG_READ(conn_reg.mcu_base + 0x16c));
-			WMT_PLAT_PR_DBG("0x18007104(0x%x)\n",
-					CONSYS_REG_READ(conn_reg.mcu_conn_hif_on_base +
-					CONSYS_CPUPCR_OFFSET));
-			msleep(20);
-			cnt++;
-		}
-
-		/*
-		 * 0x18002600 is the connector MCU's boot handshake: it reads 0x1D1E
-		 * once the MCU has started executing from EMI. If it never does, the
-		 * firmware is not running and every later STP command over BTIF will
-		 * time out while conn registers still answer - so say so out loud
-		 * instead of carrying on silently.
-		 */
-		if (consys_ver_id != 0x1D1E) {
-			WMT_PLAT_PR_ERR(
-				"connector MCU did not boot: 0x18002600=0x%x after %u polls\n",
-				consys_ver_id, cnt);
-			/*
-			 * One extra line, and only on failure: 0x1800216c and the
-			 * CPUPCR tell "the core never left reset" from "the core runs
-			 * but its EMI handshake never completes", which is the
-			 * difference between a clock problem and a firmware problem.
-			 * Both were already read inside the loop, at DBG, i.e. never
-			 * visible on the phone.
-			 */
-			WMT_PLAT_PR_ERR("MCU boot detail: 0x1800216c=0x%x CPUPCR=0x%x\n",
-					CONSYS_REG_READ(conn_reg.mcu_base + 0x16c),
-					CONSYS_REG_READ(conn_reg.mcu_conn_hif_on_base +
-							CONSYS_CPUPCR_OFFSET));
-			consys_power_snapshot("MCU did not boot");
-		}
-		else
-			WMT_PLAT_PR_ERR("connector MCU booted: 0x18002600=0x1d1e, 0x18004154=0x%x\n",
+		/* Only read conn-side registers when SPM says CONN is powered on. */
+		if (conn_reg.spm_base && (CONSYS_REG_READ(conn_reg.spm_base + 0x160) & BIT(1)))
+			WMT_PLAT_PR_ERR("MCU state before reset: 0x18002600=0x%x, 0x18004154=0x%x\n",
+					CONSYS_REG_READ(conn_reg.mcu_base + 0x600),
 					conn_reg.mcu_conn_hif_pdma_base ?
 					CONSYS_REG_READ(conn_reg.mcu_conn_hif_pdma_base +
 						CONSYS_HIF_PDMA_AXI_RREADY) : 0);
+		return 0;
 	}
+
+	/*16.deassert CONNSYS CPU SW reset 0x10007018 "[12]=1'b0 [31:24] =8'h88 (key)" */
+	CONSYS_REG_WRITE(conn_reg.ap_rgu_base + CONSYS_CPU_SW_RST_OFFSET,
+			(CONSYS_REG_READ(conn_reg.ap_rgu_base + CONSYS_CPU_SW_RST_OFFSET) &
+			 ~CONSYS_CPU_SW_RST_BIT) | CONSYS_CPU_SW_RST_CTRL_KEY);
+
+	for (cnt = 0; cnt < 50; cnt++) {
+		consys_ver_id = CONSYS_REG_READ(conn_reg.mcu_base + 0x600);
+		WMT_PLAT_PR_DBG("0x18002600(0x%x)\n", consys_ver_id);
+		WMT_PLAT_PR_DBG("0x1800216c(0x%x)\n",
+				CONSYS_REG_READ(conn_reg.mcu_base + 0x16c));
+		WMT_PLAT_PR_DBG("0x18007104(0x%x)\n",
+				CONSYS_REG_READ(conn_reg.mcu_conn_hif_on_base +
+				CONSYS_CPUPCR_OFFSET));
+		if (consys_ver_id == 0x1D1E)
+			break;
+		if (cnt < 49)
+			msleep(20);
+	}
+
+	/*
+	 * 0x18002600 is the connector MCU's boot handshake: it reads 0x1D1E
+	 * once the MCU has started executing from EMI. If it never does, the
+	 * firmware is not running and every later STP command over BTIF will
+	 * time out while conn registers still answer - so keep VCN18 in SW mode
+	 * and return an error so power-on can unwind and retry cleanly.
+	 */
+	if (consys_ver_id != 0x1D1E) {
+		WMT_PLAT_PR_ERR(
+			"connector MCU did not boot: 0x18002600=0x%x after %u polls\n",
+			consys_ver_id, cnt);
+		WMT_PLAT_PR_ERR("MCU boot detail: 0x1800216c=0x%x CPUPCR=0x%x\n",
+				CONSYS_REG_READ(conn_reg.mcu_base + 0x16c),
+				CONSYS_REG_READ(conn_reg.mcu_conn_hif_on_base +
+						CONSYS_CPUPCR_OFFSET));
+		consys_power_snapshot("MCU did not boot");
+		consys_vcn18_force_sw_on();
+		return -ETIMEDOUT;
+	}
+
+	{
+		UINT32 pdma_rready = conn_reg.mcu_conn_hif_pdma_base ?
+			CONSYS_REG_READ(conn_reg.mcu_conn_hif_pdma_base +
+					CONSYS_HIF_PDMA_AXI_RREADY) : 0;
+
+		if (cnt > 10)
+			WMT_PLAT_PR_ERR(
+				"connector MCU booted: 0x18002600=0x1d1e after %u polls (%u ms), 0x18004154=0x%x\n",
+				cnt, cnt * 20, pdma_rready);
+		else
+			WMT_PLAT_PR_ERR("connector MCU booted: 0x18002600=0x1d1e, 0x18004154=0x%x\n",
+					pdma_rready);
+	}
+
+	/* The chip is alive and booted from EMI: it can hold VCN18 via SRCLKEN0 now. */
+	consys_vcn18_handover_srclken0();
+	return 0;
 }
 
 static VOID consys_hw_spm_clk_gating_enable(VOID)
@@ -1075,8 +1084,6 @@ static INT32 polling_consys_chipid(VOID)
 			WMT_PLAT_PR_DBG("consys FW version id(0x%x)\n", consys_fw_ver & 0xFFFF);
 
 			consys_dl_rom_patch(consys_ver_id, consys_fw_ver);
-			/* The chip is alive: it can hold its own rail now. */
-			consys_vcn18_handover_srclken0();
 			break;
 		}
 		WMT_PLAT_PR_ERR("Read CONSYS version id(0x%08x)", consys_ver_id);
@@ -1268,8 +1275,8 @@ static INT32 consys_hw_vcn18_ctrl(MTK_WCN_BOOL enable)
 		wmt_pmic_set_ldo_lp(MT6359_LDO_VCN18_CON0, 0);
 		/*
 		 * VCN18 stays in SW mode here, and the handover to SRCLKEN0 happens
-		 * only after the MCU answered (consys_vcn18_handover_srclken0(),
-		 * called from polling_consys_chipid()).
+		 * only after the MCU reaches 0x1D1E (consys_vcn18_handover_srclken0(),
+		 * called from consys_hw_reset_bit_set(DISABLE)).
 		 *
 		 * Handing it over at this point is what killed Wi-Fi after the hard
 		 * reset of 18.11 (LEAD-NOTE-37): from the handover on, the rail is on

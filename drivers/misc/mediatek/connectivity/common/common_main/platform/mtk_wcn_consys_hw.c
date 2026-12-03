@@ -127,26 +127,7 @@ const struct of_device_id apwmt_of_ids[] = {
 	{.compatible = "mediatek,mt6580-consys",},
 	{.compatible = "mediatek,mt6735-consys",},
 	{.compatible = "mediatek,mt6739-consys",},
-	{.compatible = "mediatek,mt6755-consys",},
-	{.compatible = "mediatek,mt6757-consys",},
-	{.compatible = "mediatek,mt6758-consys",},
-	{.compatible = "mediatek,mt6759-consys",},
-	{.compatible = "mediatek,mt6763-consys",},
-	{.compatible = "mediatek,mt6797-consys",},
-	{.compatible = "mediatek,mt8127-consys",},
-	{.compatible = "mediatek,mt8163-consys",},
-	{.compatible = "mediatek,mt8167-consys",},
-	{.compatible = "mediatek,mt6775-consys",},
-	{.compatible = "mediatek,mt6771-consys",},
-	{.compatible = "mediatek,mt6765-consys",},
-	{.compatible = "mediatek,mt6761-consys",},
-	{.compatible = "mediatek,mt6779-consys",},
-	{.compatible = "mediatek,mt6768-consys",},
 	{.compatible = "mediatek,mt6785-consys",},
-	{.compatible = "mediatek,mt6833-consys",},
-	{.compatible = "mediatek,mt6853-consys",},
-	{.compatible = "mediatek,mt6873-consys",},
-	{.compatible = "mediatek,mt8168-consys",},
 	{}
 };
 struct CONSYS_BASE_ADDRESS conn_reg;
@@ -788,8 +769,11 @@ INT32 mtk_wcn_consys_hw_reg_ctrl(UINT32 on, UINT32 co_clock_type)
 		WMT_STEP_DO_ACTIONS_FUNC(STEP_TRIGGER_POINT_POWER_ON_BEFORE_GET_CONNSYS_ID);
 
 		if (wmt_consys_ic_ops->polling_consys_ic_chipid &&
-			wmt_consys_ic_ops->polling_consys_ic_chipid() < 0)
+			wmt_consys_ic_ops->polling_consys_ic_chipid() < 0) {
+			mtk_wcn_consys_hw_efuse_paldo_ctrl(DISABLE, co_clock_type);
+			mtk_wcn_consys_hw_reg_ctrl(0, co_clock_type);
 			return -1;
+		}
 
 		if (wmt_consys_ic_ops->consys_ic_hw_vcn_ctrl_after_idle)
 			wmt_consys_ic_ops->consys_ic_hw_vcn_ctrl_after_idle();
@@ -811,12 +795,22 @@ INT32 mtk_wcn_consys_hw_reg_ctrl(UINT32 on, UINT32 co_clock_type)
 			wmt_consys_ic_ops->consys_ic_wifi_ctrl_setting();
 		if (wmt_consys_ic_ops->consys_ic_bus_timeout_config)
 			wmt_consys_ic_ops->consys_ic_bus_timeout_config();
-		if (wmt_consys_ic_ops->consys_ic_hw_reset_bit_set)
-			wmt_consys_ic_ops->consys_ic_hw_reset_bit_set(DISABLE);
+		if (wmt_consys_ic_ops->consys_ic_hw_reset_bit_set) {
+			iRet = wmt_consys_ic_ops->consys_ic_hw_reset_bit_set(DISABLE);
+			if (iRet) {
+				WMT_PLAT_PR_ERR("consys_ic_hw_reset_bit_set(DISABLE) fail(%d)\n",
+						iRet);
+				mtk_wcn_consys_hw_efuse_paldo_ctrl(DISABLE, co_clock_type);
+				mtk_wcn_consys_hw_reg_ctrl(0, co_clock_type);
+				return iRet;
+			}
+		}
 
 		msleep(20);
 
 	} else {
+		if (wmt_consys_ic_ops->consys_ic_hw_reset_bit_set)
+			wmt_consys_ic_ops->consys_ic_hw_reset_bit_set(ENABLE);
 		if (wmt_consys_ic_ops->consys_ic_ahb_clock_ctrl)
 			wmt_consys_ic_ops->consys_ic_ahb_clock_ctrl(DISABLE);
 		if (wmt_consys_ic_ops->consys_ic_hw_power_ctrl)
@@ -1004,6 +998,13 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
 	}
 
 	/*
+	 * Assert TOP_RGU MCU SW reset before CONN genpd powers on so the MCU
+	 * cannot start executing before rails, pinmux, clocks, and EMI are ready.
+	 */
+	if (wmt_consys_ic_ops->consys_ic_hw_reset_bit_set)
+		wmt_consys_ic_ops->consys_ic_hw_reset_bit_set(ENABLE);
+
+	/*
 	 * Switch the conn domain on before a single register is touched, and
 	 * hold it for as long as a function is powered. This replaces the
 	 * vendor's clk_prepare_enable(<&scpsys SCP_SYS_CONN>) at the same point
@@ -1027,16 +1028,23 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
 	}
 	mutex_unlock(&conn_pm_lock);
 
-	iRet += mtk_wcn_consys_hw_reg_ctrl(1, co_clock_type);
-	iRet += mtk_wcn_consys_hw_gpio_ctrl(1);
+	iRet = mtk_wcn_consys_hw_reg_ctrl(1, co_clock_type);
+	if (!iRet) {
+		iRet += mtk_wcn_consys_hw_gpio_ctrl(1);
+		if (iRet) {
+			mtk_wcn_consys_hw_gpio_ctrl(0);
+			mtk_wcn_consys_hw_efuse_paldo_ctrl(DISABLE, co_clock_type);
+			mtk_wcn_consys_hw_reg_ctrl(0, co_clock_type);
+		} else {
+			/* Release the PDMA hold taken in mtk_wcn_consys_hw_pwr_off(), the same
+			 * way the vendor's reset releases it once reg_ctrl(1) has finished.
+			 */
+			if (wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high)
+				wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high(0);
 
-	/* Release the PDMA hold taken in mtk_wcn_consys_hw_pwr_off(), the same
-	 * way the vendor's reset releases it once reg_ctrl(1) has finished.
-	 */
-	if (wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high)
-		wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high(0);
-
-	mtk_wcn_consys_jtag_set_for_mcu();
+			mtk_wcn_consys_jtag_set_for_mcu();
+		}
+	}
 
 	if (iRet) {
 		/*
@@ -1163,11 +1171,14 @@ INT32 mtk_wcn_consys_hw_rst(UINT32 co_clock_type)
 	mtk_wcn_soc_restore_wifi_cal_result();
 
 	/*2. do whole hw power on flow */
-	iRet += mtk_wcn_consys_hw_reg_ctrl(1, co_clock_type);
+	{
+		INT32 reg_ret = mtk_wcn_consys_hw_reg_ctrl(1, co_clock_type);
 
-	/* Make sure pdma_axi_rready_force_high set to 0 after reset */
-	if (wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high)
-		wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high(0);
+		iRet += reg_ret;
+		/* Make sure pdma_axi_rready_force_high set to 0 after reset */
+		if (!reg_ret && wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high)
+			wmt_consys_ic_ops->consys_ic_set_pdma_axi_rready_force_high(0);
+	}
 
 	mtk_consys_set_chip_reset_status(0);
 

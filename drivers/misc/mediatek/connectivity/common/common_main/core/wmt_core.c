@@ -1158,7 +1158,15 @@ pwr_on_rty:
 	iRet = wmt_core_ctrl(WMT_CTRL_HW_PWR_ON, &ctrlPa1, &ctrlPa2);
 	if (iRet) {
 		WMT_ERR_FUNC("WMT-CORE: WMT_CTRL_HW_PWR_ON fail iRet(%d)\n", iRet);
-		if (retry-- == 0) {
+		/*
+		 * wmt_ctrl_hw_pwr_on() sets WMT_STAT_PWR before calling
+		 * wmt_plat_pwr_ctrl(FUNC_ON), and mtk_wcn_consys_hw_pwr_on()
+		 * already unwound hw_reg_ctrl(0) and runtime PM on failure.
+		 * Clear WMT_STAT_PWR so retries and subsequent power-ons do
+		 * not treat the failed block as already powered.
+		 */
+		osal_clear_bit(WMT_STAT_PWR, &gDevWmt.state);
+		if (retry-- > 0) {
 			WMT_INFO_FUNC("WMT-CORE: retry (%d)\n", retry);
 			goto pwr_on_rty;
 		}

@@ -507,6 +507,15 @@ static int mt8195_scp_clk_get(struct mtk_scp *scp)
 /* crc32 of a run of zeros: what a cleared range reads as */
 #define MT6785_ZERO_CRC			0x00000000
 #define MT6785_SCP_L1C_STRIDE		0x3000
+#define MT6785_SCP_SYS_CTRL		0xe4
+#define MT6785_SCP_AHB_SLICE_POST_WT	BIT(1)
+#define MT6785_L1C_CON			0x00
+#define MT6785_L1C_OP			0x04
+#define MT6785_L1C_REGION_EN		0x2c
+#define MT6785_L1C_ENTRY_N(n)		(0x2000 + (n) * 4)
+#define MT6785_L1C_END_ENTRY_N(n)	(0x2040 + (n) * 4)
+#define MT6785_L1C_DRAM_BASE		0x80000
+#define MT6785_L1C_DRAM_END		0x10000000
 
 /*
  * LK's own layout inside its "SCP-reserved" region (pl_lk.txt:2305-2306, :2406-2411): the
@@ -562,6 +571,7 @@ struct mt6785_scp_region_info {
 	u32 dl1c_con;
 	u32 scpctl;
 	u32 ap_params_start;
+	char platform[12];
 };
 
 /*
@@ -646,12 +656,15 @@ static bool mt6785_scp_is_up(struct mtk_scp *scp)
 }
 
 static void mt6785_scp_state(struct mtk_scp *scp, const char *when);
+static void mt8183_scp_stop(struct mtk_scp *scp);
 
 static int mt6785_scp_before_load(struct mtk_scp *scp)
 {
 	struct mtk_scp_of_cluster *cluster = scp->cluster;
 	u32 val;
 	int ret;
+
+	mt8183_scp_stop(scp);
 
 	/*
 	 * LK sets up the two L1 cache instances before it writes the region information:
@@ -725,8 +738,9 @@ static int mt6785_scp_before_load(struct mtk_scp *scp)
 	if (ret)
 		return ret;
 
-	/* Clear any stale SCP to host interrupt */
+	/* Clear any stale SCP to host interrupt and AP->SCP doorbell */
 	writel(MT8183_SCP_IPC_INT_BIT, cluster->reg_base + MT8183_SCP_TO_HOST);
+	writel(0, cluster->reg_base + MT6785_SCP_GIPC_IN);
 
 	/*
 	 * No write to the SCP clock block at cfg + 0x4000 here, and that is deliberate:
@@ -3519,14 +3533,49 @@ static const void *mtk_img_find(const struct firmware *fw, const char *want,
  * 0x9fc00000 cannot be relied on because a kernel without that reservation (the base kernel
  * before a kexec trial) hands it to the allocator.
  */
+static void mt6785_scp_l1c_init(struct mtk_scp *scp)
+{
+	unsigned int inst, r;
+
+	if (!scp->l1c_base)
+		return;
+
+	for (inst = 0; inst < 2; inst++) {
+		void __iomem *l1c = scp->l1c_base + inst * MT6785_SCP_L1C_STRIDE;
+
+		if (readl(l1c + MT6785_L1C_CON) & BIT(0)) {
+			writel((9 << 1) | BIT(0), l1c + MT6785_L1C_OP);
+			writel((1 << 1) | BIT(0), l1c + MT6785_L1C_OP);
+		}
+		writel(0, l1c + MT6785_L1C_CON);
+		writel(0, l1c + MT6785_L1C_REGION_EN);
+		for (r = 0; r < 16; r++) {
+			writel(0, l1c + MT6785_L1C_ENTRY_N(r));
+			writel(0, l1c + MT6785_L1C_END_ENTRY_N(r));
+		}
+
+		/* 8 KB L1C, DRAM cacheable region 0x80000..0x10000000, enable + invalidate */
+		writel(0x100, l1c + MT6785_L1C_CON);
+		writel(MT6785_L1C_DRAM_BASE | BIT(8), l1c + MT6785_L1C_ENTRY_N(0));
+		writel(MT6785_L1C_DRAM_END, l1c + MT6785_L1C_END_ENTRY_N(0));
+		writel(BIT(0), l1c + MT6785_L1C_REGION_EN);
+		writel(0x100 | BIT(0) | BIT(2) | BIT(3), l1c + MT6785_L1C_CON);
+		writel((1 << 1) | BIT(0), l1c + MT6785_L1C_OP);
+	}
+
+	dev_info(scp->dev, "l1c init: IL1C_CON %#x DL1C_CON %#x\n",
+		 readl(scp->l1c_base),
+		 readl(scp->l1c_base + MT6785_SCP_L1C_STRIDE));
+}
+
 static int mt6785_scp_stage_mtk_image(struct mtk_scp *scp, const struct firmware *fw)
 {
 	struct mt6785_scp_region_info ri = { 0 };
 	size_t loader_len = 0, scp_len = 0, dram_len = 0;
 	const void *loader, *scp_img, *dram;
-	u32 fw_len, rest_len;
-	/* the images go where the SCP master may read them: LK's own region */
-	dma_addr_t base = scp->lk_phys;
+	u32 fw_len;
+	/* stage into scp-memory@50000000 (RW for AP; 0x9fc00000 is EMI MPU read-only) */
+	dma_addr_t base = scp->dma_addr;
 
 	loader = mtk_img_find(fw, "tinysys-loader-CM4_A", &loader_len);
 	scp_img = mtk_img_find(fw, "tinysys-scp-CM4_A", &scp_len);
@@ -3536,66 +3585,69 @@ static int mt6785_scp_stage_mtk_image(struct mtk_scp *scp, const struct firmware
 			!!loader, !!scp_img, !!dram);
 		return -EINVAL;
 	}
+	if (!scp->cpu_addr ||
+	    scp->data->scp_sizes->max_dram_size < MT6785_SCP_LK_REGION_MIN)
+		return -ENOMEM;
 	if (loader_len > MT6785_SCP_LOADER_SLOT ||
-	    MT6785_LK_DRAM_OFS + dram_len > scp->lk_size) {
-		dev_err(scp->dev, "image does not fit: loader %#zx dram %#zx\n",
-			loader_len, dram_len);
+	    MT6785_LK_FIRMWARE_OFS + scp_len > MT6785_LK_DRAM_OFS * 2 ||
+	    MT6785_LK_DRAM_OFS * 2 + dram_len > scp->data->scp_sizes->max_dram_size) {
+		dev_err(scp->dev, "image does not fit: loader %#zx scp %#zx dram %#zx\n",
+			loader_len, scp_len, dram_len);
 		return -EINVAL;
 	}
 
 	/*
-	 * LK's own layout, address for address (pl_lk.txt:2406-2411): the firmware's TCM part at
-	 * +0x800 with 0xbb800 bytes - the loader copies exactly that to core 0x800, so anything
-	 * beyond it is not staged at all - and the dram record at +0x100000. The backup slot stays
-	 * free for the vendor's own copy.
+	 * Follow LK's layout inside scp->cpu_addr: loader at +0, full tinysys-scp-CM4_A
+	 * (including sensor overlays at +0x1ab000) at +0x800, then dram at +0x100000 and
+	 * backup at +0x200000. tinysys-loader-CM4_A remaps L1C_REMAP_CFG* from ap_loader_start.
 	 */
 	fw_len = min_t(size_t, scp_len, MT6785_SCP_FIRMWARE_TCM_MAX);
-	rest_len = 0;
 	scp->mtk_dram_ofs = MT6785_LK_DRAM_OFS;
+
+	memset(scp->cpu_addr, 0, MT6785_SCP_LK_REGION_MIN);
+	memcpy(scp->cpu_addr, loader, loader_len);
+	memcpy(scp->cpu_addr + MT6785_LK_FIRMWARE_OFS, scp_img, scp_len);
+	memcpy(scp->cpu_addr + scp->mtk_dram_ofs, dram, dram_len);
+	memcpy(scp->cpu_addr + MT6785_LK_DRAM_OFS * 2, dram, dram_len);
+	dma_wmb();
 
 	memcpy_toio(scp->sram_base, loader, loader_len);
 	/* LK's own copy puts the initial stack pointer and the reset vector here (0x538, 0x1e1) */
 	dev_info(scp->dev, "loader in the TCM: SP %#x reset vector %#x, %#zx bytes from the firmware\n",
 		 readl(scp->sram_base), readl(scp->sram_base + 4), loader_len);
-	if (!scp->lk_base) {
-		dev_err(scp->dev, "no region to stage the firmware into\n");
-		return -ENODEV;
-	}
-	memcpy_toio(scp->lk_base + MT6785_LK_FIRMWARE_OFS, scp_img, fw_len);
-	/*
-	 * Keep where those bytes came from, so the post-mortem can compare the region with
-	 * the image word by word and name the ranges something wrote over (see
-	 * mt6785_scp_diff_region()).
-	 */
+
 	mt6785_region_ref.img = scp->image;
 	mt6785_region_ref.fw_ofs = (const u8 *)scp_img - (const u8 *)scp->image;
 	mt6785_region_ref.fw_len = fw_len;
 	mt6785_region_ref.dram_ofs = (const u8 *)dram - (const u8 *)scp->image;
 	mt6785_region_ref.dram_len = dram_len;
-	memcpy_toio(scp->lk_base + scp->mtk_dram_ofs, dram, dram_len);
-	/* the loader is staged in that region as well, where LK puts it */
-	memcpy_toio(scp->lk_base, loader, loader_len);
+
+	writel(readl(scp->cluster->reg_base + MT6785_SCP_SYS_CTRL) |
+	       MT6785_SCP_AHB_SLICE_POST_WT,
+	       scp->cluster->reg_base + MT6785_SCP_SYS_CTRL);
+	mt6785_scp_l1c_init(scp);
 
 	ri.ap_loader_start = base;
-	ri.ap_loader_size = MT6785_SCP_LOADER_SLOT;
+	ri.ap_loader_size = loader_len;
 	ri.ap_firmware_start = base + MT6785_LK_FIRMWARE_OFS;
 	ri.ap_firmware_size = fw_len;
 	ri.ap_dram_start = base + scp->mtk_dram_ofs;
 	ri.ap_dram_size = dram_len;
 	ri.ap_dram_backup_start = base + MT6785_LK_DRAM_OFS * 2;
-	ri.il1c_con = MT6785_SCP_L1C_CON;
-	ri.dl1c_con = MT6785_SCP_L1C_CON;
-	/* the remaining fields LK prints as zero for this board (pl_lk.txt:2411-2414) */
+	ri.il1c_con = scp->l1c_base ? readl(scp->l1c_base) : MT6785_SCP_L1C_CON;
+	ri.dl1c_con = scp->l1c_base ? readl(scp->l1c_base + MT6785_SCP_L1C_STRIDE) :
+				      MT6785_SCP_L1C_CON;
 	ri.scp_log_thru_ap_uart = 0;
 	ri.scpctl = 0;
 	ri.ap_params_start = 0;
 	ri.struct_size = sizeof(ri);
+	strscpy(ri.platform, "MT6785", sizeof(ri.platform));
 	memcpy_toio(scp->sram_base + MT6785_SCP_REGION_INFO_OFFSET, &ri, sizeof(ri));
 	/* the loader must see the region info before the core is released */
 	wmb();
 
-	dev_info(scp->dev, "staged: loader %#zx to the TCM, firmware %#x at %#llx, dram %#zx at %#llx, l1c %#x/%#x\n",
-		 loader_len, fw_len, (u64)ri.ap_firmware_start, dram_len,
+	dev_info(scp->dev, "staged: loader %#zx to the TCM, firmware %#x (%#zx total) at %#llx, dram %#zx at %#llx, l1c %#x/%#x\n",
+		 loader_len, fw_len, scp_len, (u64)ri.ap_firmware_start, dram_len,
 		 (u64)ri.ap_dram_start, ri.il1c_con, ri.dl1c_con);
 
 	return 0;
@@ -3745,20 +3797,6 @@ static void mt6785_scp_mpu_probe(struct mtk_scp *scp)
 	    ea == (MT6785_EMIMPU_SCP_END >> MT6785_EMIMPU_ALIGN_BITS))
 		dev_info(scp->dev, "EMI MPU region %u still holds LK's own words: the SCP's domain is allowed\n",
 			 MT6785_EMIMPU_SCP_REGION);
-
-	/* put the reference back: one call per domain group, group 1 first, as the vendor does */
-	for (g = ARRAY_SIZE(apc) - 1; g >= 0; g--) {
-		arm_smccc_smc(MT6785_EMIMPU_CONTROL, MT6785_EMIMPU_SET,
-			      (MT6785_EMIMPU_SCP_REGION << 24) |
-			      (MT6785_EMIMPU_SCP_START >> MT6785_EMIMPU_ALIGN_BITS),
-			      (g << 24) |
-			      (MT6785_EMIMPU_SCP_END >> MT6785_EMIMPU_ALIGN_BITS),
-			      lk_apc[g], 0, 0, 0, &res);
-		dev_info(scp->dev, "EMI MPU set region %u group %d to %#x: returned %ld\n",
-			 MT6785_EMIMPU_SCP_REGION, g, lk_apc[g], (long)res.a0);
-	}
-
-	mt6785_scp_mpu_dump(scp, "after the MPU set");
 }
 
 static int mt6785_scp_clocks_on(struct mtk_scp *scp)
@@ -3860,7 +3898,7 @@ static const struct mtk_scp_of_data mt6785_of_data = {
 	.scp_stop = mt6785_scp_stop_full,
 	.scp_dump_regs = mt6785_scp_dump_regs,
 	.scp_keep_state_on_error = true,
-	.scp_maybe_preloaded = true,
+	.scp_maybe_preloaded = false,
 	.scp_use_lk_images = true,
 	.scp_mtk_image = true,
 	.scp_ipi_ack = mt6785_scp_ipi_ack,

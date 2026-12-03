@@ -65,10 +65,10 @@ static void mtk_sh_test_frames_in_order(struct kunit *test)
 	struct mtk_sh_frame f;
 	u32 pos = 0, next;
 
-	fill_vec_frame(ring, MTK_SH_TYPE_ACCEL, 0, 0x1122334455667788ULL, -7);
-	fill_vec_frame(ring + MTK_SH_DATA_UNIT_SIZE, MTK_SH_TYPE_GYRO, 1, 42, 9);
+	fill_vec_frame(ring, MTK_SH_TYPE_ACCEL - 1, 0, 0x1122334455667788ULL, -7);
+	fill_vec_frame(ring + MTK_SH_DATA_UNIT_SIZE, MTK_SH_TYPE_GYRO - 1, 1, 42, 9);
 	fill_scalar_frame(ring + MTK_SH_DATA_UNIT_SIZE * 2,
-			  MTK_SH_TYPE_LIGHT, 0, 99, 320);
+			  MTK_SH_TYPE_LIGHT - 1, 0, 99, 320);
 
 	KUNIT_ASSERT_EQ(test, mtk_sh_next_frame(ring, sizeof(ring), pos, &f, &next), 0);
 	KUNIT_EXPECT_EQ(test, f.type, MTK_SH_TYPE_ACCEL);
@@ -102,6 +102,9 @@ static void mtk_sh_test_unknown_type_is_rejected(struct kunit *test)
 	fill_vec_frame(ring, 0x7e, 0, 1, 0);
 	KUNIT_EXPECT_EQ(test, mtk_sh_next_frame(ring, sizeof(ring), 0, &f, &next),
 			-EBADMSG);
+	fill_vec_frame(ring, 0xff, 0, 1, 0);
+	KUNIT_EXPECT_EQ(test, mtk_sh_next_frame(ring, sizeof(ring), 0, &f, &next),
+			-EBADMSG);
 }
 
 /* a frame whose header is whole but whose slot runs past the buffer */
@@ -111,7 +114,7 @@ static void mtk_sh_test_truncated_frame_is_rejected(struct kunit *test)
 	struct mtk_sh_frame f;
 	u32 next;
 
-	fill_vec_frame(ring, MTK_SH_TYPE_ACCEL, 0, 1, 0);
+	fill_vec_frame(ring, MTK_SH_TYPE_ACCEL - 1, 0, 1, 0);
 	KUNIT_EXPECT_EQ(test, mtk_sh_next_frame(ring, MTK_SH_DATA_UNIT_SIZE - 1,
 						0, &f, &next), -EBADMSG);
 	/* and a frame whose own header does not fit at all */
@@ -471,12 +474,12 @@ static void mtk_sh_test_ring_44b_stride_and_wrap(struct kunit *test)
 
 	/* 4-slot ring where wp wraps past end (rp = slot 2, wp = slot 1). */
 	memset(ring_data, 0, sizeof(ring_data));
-	fill_scalar_frame(ring_data, MTK_SH_TYPE_LIGHT,
+	fill_scalar_frame(ring_data, MTK_SH_TYPE_LIGHT - 1,
 			  MTK_SH_DATA_ACTION, 300, 512);
 	fill_vec_frame(ring_data + MTK_SH_DATA_UNIT_SIZE * 2,
-		       MTK_SH_TYPE_ACCEL, MTK_SH_DATA_ACTION, 100, -12);
+		       MTK_SH_TYPE_ACCEL - 1, MTK_SH_DATA_ACTION, 100, -12);
 	fill_vec_frame(ring_data + MTK_SH_DATA_UNIT_SIZE * 3,
-		       MTK_SH_TYPE_GYRO, MTK_SH_DATA_ACTION, 200, 34);
+		       MTK_SH_TYPE_GYRO - 1, MTK_SH_DATA_ACTION, 200, 34);
 
 	rp = MTK_SH_DATA_UNIT_SIZE * 2;
 	wp = MTK_SH_DATA_UNIT_SIZE;

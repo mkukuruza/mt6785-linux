@@ -63,17 +63,13 @@ struct mtk_sh_frame {
 };
 
 /*
- * The sensor type byte of a frame is MediaTek's SENSOR_TYPE_*, which follows
- * Android's numbering. Taken from the vendor's own header for this phone:
- * MiCode/Xiaomi_Kernel_OpenSource, branch rosemary-r-oss, commit
- * 7094834e4fca19af2ca43a752debf95c0022b949,
- * drivers/misc/mediatek/sensors-1.0/hwmon/include/hwmsensor.h:30-37 -
- * ACCELEROMETER 1, MAGNETIC_FIELD 2, ORIENTATION 3, GYROSCOPE 4, LIGHT 5,
- * PROXIMITY 8. The sensor hub's handle ids are the same numbers minus one
- * (hwmsensor.h:96-103: ID_ACCELEROMETER = ID_BASE + SENSOR_TYPE_ACCELEROMETER - 1),
- * which is why the type byte and the handle must not be confused. The SCP
- * firmware is built from the same vendor tree (its strings name
- * middleware/contexthub/...), so it speaks these numbers.
+ * Internal sensor type numbers follow Android/MediaTek SENSOR_TYPE_*, which
+ * ConfigCmd (IPI_CHRE) expects: ACCELEROMETER 1, MAGNETIC_FIELD 2,
+ * ORIENTATION 3, GYROSCOPE 4, LIGHT 5, PROXIMITY 8 (hwmsensor.h:30-37).
+ * However, data_unit_t.sensor_type (p[0]) in the DRAM ring carries the hub's
+ * 0-based handle ID (ID_BASE + SENSOR_TYPE_* - 1: 0=accel, 3=gyro, 4=light,
+ * 7=proximity). mtk_sh_next_frame() converts the wire handle byte back to this
+ * 1-based enum so all callers speak a single type space.
  */
 enum mtk_sh_type {
 	MTK_SH_TYPE_ACCEL = 1,		/* SENSOR_TYPE_ACCELEROMETER */

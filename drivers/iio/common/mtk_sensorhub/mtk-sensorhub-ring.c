@@ -8,6 +8,7 @@
  * timestamp, and a vector payload is six 32-bit words with biases plus the
  * temperature-or-status word (mtk_sensor_vec_t below).
  */
+#include <linux/limits.h>
 #include <linux/unaligned.h>
 
 #include "mtk-sensorhub-ring.h"
@@ -68,7 +69,10 @@ int mtk_sh_next_frame(const u8 *buf, size_t buf_size, u32 pos,
 	if (buf_size - pos < MTK_SH_DATA_UNIT_SIZE)
 		return -EBADMSG;
 
-	type = p[0];
+	if (p[0] == U8_MAX)
+		return -EBADMSG;
+
+	type = p[0] + 1;
 	frame_size = mtk_sh_frame_size(type);
 	if (!frame_size)
 		return -EBADMSG;

@@ -124,12 +124,16 @@ static const struct {
 	int retry;
 } at_init[] = {
 	{ "AT", 30 }, { "AT+CMEE=1", 0 }, { "AT+ESIMS=1", 0 }, { "AT+EBOOT=0", 0 },
-	{ "AT+CFUN=0", 0 }, { "AT+CMGF=0", 30 },
+	{ "AT+CFUN=0", 0 }, { "AT+CFUN?", 0 }, { "AT+CMGF=0", 30 },
 };
 
 #define AT_STEPS ((int)(sizeof(at_init) / sizeof(*at_init)))
 
 static int verbose;
+static int at_check_only;
+static int at_timeout_s = AT_TIMEOUT;
+static const char *at_port_override;
+static const char *at_ready_path = AT_READY;
 
 static void log_msg(const char *fmt, ...)
 {
@@ -2324,7 +2328,7 @@ static int fs_packet(const unsigned char *pkt, size_t len, struct buf **out)
  * while it runs, call at_tick() at least every 200 ms
  */
 struct at {
-	int active, fd, step, opened;
+	int active, fd, step, opened, failed;
 	double created, step_start, sent;
 	struct buf buf;
 };
@@ -2355,6 +2359,50 @@ static int net_links(char ***links)
 	return n;
 }
 
+static void at_ready_clear(void)
+{
+	unlink(at_ready_path);
+}
+
+static int at_is_cfun_step(int step)
+{
+	return step >= 0 && step < AT_STEPS &&
+	       (!strcmp(at_init[step].cmd, "AT+CFUN=0") ||
+		!strcmp(at_init[step].cmd, "AT+CFUN?"));
+}
+
+static int cfun_reply_is_off(const struct buf *b)
+{
+	const unsigned char *p = b->p, *end = b->p + b->len;
+
+	while (p + 8 <= end) {
+		const unsigned char *hit = memmem(p, (size_t)(end - p), "+CFUN:", 6);
+
+		if (!hit)
+			return 0;
+		const unsigned char *q = hit + 6;
+		while (q < end && (*q == ' ' || *q == '\t'))
+			q++;
+		if (q < end && *q == '0' &&
+		    (q + 1 == end || q[1] == '\r' || q[1] == '\n' || q[1] == ',' || q[1] == ' '))
+			return 1;
+		p = hit + 6;
+	}
+	return 0;
+}
+
+static void at_fail_closed(struct at *a, const char *reason)
+{
+	if (a->fd >= 0) {
+		close(a->fd);
+		a->fd = -1;
+	}
+	a->active = 0;
+	a->failed = 1;
+	at_ready_clear();
+	log_msg("FAIL-CLOSED: %s (AT port withheld from ModemManager)", reason);
+}
+
 static void at_finish(struct at *a)
 {
 	char **links, path[320];
@@ -2364,12 +2412,15 @@ static void at_finish(struct at *a)
 		close(a->fd);
 		a->fd = -1;
 	}
-	fd = open(AT_READY, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+	a->active = 0;
+	fd = open(at_ready_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
 	if (fd < 0) {
-		fprintf(stderr, "%s: %s\n", AT_READY, strerror(errno));
+		fprintf(stderr, "%s: %s\n", at_ready_path, strerror(errno));
 		exit(1);
 	}
 	close(fd);
+	if (at_check_only)
+		return;
 	/* let ModemManager see the AT port and the data links now */
 	n = net_links(&links);
 	for (i = -1; i < n; i++) {
@@ -2404,7 +2455,7 @@ static void at_send(struct at *a)
 	n = snprintf(cmd, sizeof(cmd), "%s\r", at_init[a->step].cmd);
 	if (write(a->fd, cmd, n) < 0) {		/* port removed under us */
 		log_msg("AT port: [Errno %d] %s", errno, strerror(errno));
-		at_finish(a);
+		at_fail_closed(a, "AT port write failed");
 	}
 }
 
@@ -2471,35 +2522,37 @@ static int at_start(struct at *a)
 	static char *port;
 
 	if (!port)
-		port = at_port_find();
+		port = at_port_override ? strdup(at_port_override) : at_port_find();
 	if (!port) {
-		if (now_s() - a->created < 10)
+		if (now_s() - a->created < at_timeout_s)
 			return 0;
 		log_msg("AT port did not appear (no %s under 10209000.modem)",
 			AT_PORT_GLOB);
-		at_finish(a);
+		at_fail_closed(a, "AT port did not appear");
 		return 1;
 	}
 	if (!a->opened) {
-		const char *base = strrchr(port, '/') + 1;
+		if (!at_port_override) {
+			const char *base = strrchr(port, '/') + 1;
 
-		/*
-		 * The device directory, not the file: the loop below appends
-		 * "/uevent" for both the AT port and the net links. Storing the file
-		 * path here produced "/uevent/uevent" and the [Errno 20] the trial
-		 * logged.
-		 */
-		snprintf(at_port_uevent, sizeof(at_port_uevent),
-			 "/sys/class/wwan/%s", base);
+			/*
+			 * The device directory, not the file: the loop below appends
+			 * "/uevent" for both the AT port and the net links. Storing the file
+			 * path here produced "/uevent/uevent" and the [Errno 20] the trial
+			 * logged.
+			 */
+			snprintf(at_port_uevent, sizeof(at_port_uevent),
+				 "/sys/class/wwan/%s", base);
+		}
 		log_msg("AT port %s", port);
 	}
 	a->fd = open(port, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	a->opened = 1;
 	if (a->fd < 0) {
-		if (now_s() - a->created < 10)
+		if (now_s() - a->created < at_timeout_s)
 			return 0;
 		log_msg("AT port %s did not open: %s", port, strerror(errno));
-		at_finish(a);
+		at_fail_closed(a, "AT port did not open");
 		return 1;
 	}
 	at_begin(a);
@@ -2514,8 +2567,12 @@ static void at_tick(struct at *a)
 	if (a->fd < 0)
 		return;
 	retry = at_init[a->step].retry;
-	if (now - a->step_start > (retry > AT_TIMEOUT ? retry : AT_TIMEOUT)) {
+	if (now - a->step_start > (retry > at_timeout_s ? retry : at_timeout_s)) {
 		log_msg("%s: no success", at_init[a->step].cmd);
+		if (at_is_cfun_step(a->step)) {
+			at_fail_closed(a, "CFUN radio-off check timed out");
+			return;
+		}
 		at_next(a);
 	} else if (retry && now - a->sent > 1) {
 		at_send(a);
@@ -2540,6 +2597,11 @@ static void at_readable(struct at *a)
 	}
 	buf_add(&a->buf, tmp, n);
 	if (buf_has(&a->buf, "\r\nOK\r\n")) {
+		if (!strcmp(at_init[a->step].cmd, "AT+CFUN?") &&
+		    !cfun_reply_is_off(&a->buf)) {
+			at_fail_closed(a, "AT+CFUN? did not confirm +CFUN: 0");
+			return;
+		}
 		at_next(a);
 	} else if (buf_has(&a->buf, "ERROR") && !at_init[a->step].retry) {
 		/* the reply, decoded with errors='replace', stripped */
@@ -2558,6 +2620,10 @@ static void at_readable(struct at *a)
 			e--;
 		log_msg("%s: %.*s", at_init[a->step].cmd, (int)(e - s), (char *)t.p + s);
 		free(t.p);
+		if (at_is_cfun_step(a->step)) {
+			at_fail_closed(a, "CFUN radio-off command returned ERROR");
+			return;
+		}
 		at_next(a);
 	}
 }
@@ -2580,10 +2646,6 @@ static int read_state(int fd, char *s, size_t size)
 	return n;
 }
 
-static void at_ready_clear(void)
-{
-	unlink(AT_READY);
-}
 
 static void wait_driver(int timeout)
 {
@@ -2636,6 +2698,10 @@ int main(int argc, char **argv)
 		{ "root", required_argument, NULL, 'r' },
 		{ "no-boot", no_argument, NULL, 'n' },
 		{ "run", required_argument, NULL, 'R' },
+		{ "at-check-only", no_argument, NULL, 1001 },
+		{ "at-port", required_argument, NULL, 1002 },
+		{ "at-ready", required_argument, NULL, 1003 },
+		{ "at-timeout", required_argument, NULL, 1004 },
 		{ NULL, 0, NULL, 0 },
 	};
 	static const char *const names[] = { "ccci_fs", "ccci_rpc", "ccci_sys", "ccci_status" };
@@ -2672,12 +2738,48 @@ int main(int argc, char **argv)
 		case 'h':
 			usage(0);
 			break;
+		case 1001:
+			at_check_only = 1;
+			break;
+		case 1002:
+			at_port_override = optarg;
+			break;
+		case 1003:
+			at_ready_path = optarg;
+			break;
+		case 1004:
+			at_timeout_s = atoi(optarg);
+			if (at_timeout_s < 1)
+				at_timeout_s = 1;
+			break;
 		default:
 			usage(2);
 		}
 	}
 	if (optind < argc)
 		usage(2);
+	if (at_check_only) {
+		if (!at_port_override) {
+			fputs("--at-check-only requires --at-port\n", stderr);
+			return 2;
+		}
+		at_ready_clear();
+		at_new(&init);
+		while (init.active) {
+			if (!init_started)
+				init_started = at_start(&init);
+			if (init.active && init_started)
+				at_tick(&init);
+			if (!init.active || init.fd < 0)
+				break;
+			pfd[0] = (struct pollfd){ .fd = init.fd, .events = POLLIN };
+			if (poll(pfd, 1, 100) > 0 && pfd[0].revents)
+				at_readable(&init);
+		}
+		free(init.buf.p);
+		free(pkt);
+		return init.failed ? 1 : 0;
+	}
 	properties_load(root);
 	z = py_join(root, drive('Z'));
 	if (!is_dir(z)) {
@@ -2710,7 +2812,7 @@ int main(int argc, char **argv)
 	 */
 	if (strcmp(state, "ready"))
 		at_ready_clear();
-	if (!strcmp(state, "ready") && access(AT_READY, F_OK))
+	if (!strcmp(state, "ready") && access(at_ready_path, F_OK))
 		at_new(&init);
 	if (!no_boot && (!strcmp(state, "off") || !strcmp(state, "exception"))) {
 		FILE *f = fopen(SYS "/boot", "we");

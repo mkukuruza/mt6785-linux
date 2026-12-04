@@ -2085,8 +2085,8 @@
 
 		/*
 		 * The CSI-2 RX PHY: the analog block the receiver programs through, bound by the
-		 * upstream driver for this block family (phy-mtk-mipi-csi-0-5). num-lanes is the
-		 * sensor's, four on the IMX355.
+		 * upstream driver for this block family (phy-mtk-mipi-csi-0-5). CSI0 carries the
+		 * 3-trio C-PHY main camera on this board; CSI1/CSI2 remain 4-lane D-PHY ports.
 		 */
 		csi_rx_phy: phy@11c80000 {
 			compatible = "mediatek,mt8365-csi-rx";
@@ -2101,7 +2101,7 @@
 			 * those three regions, not the functional split.
 			 */
 			reg = <0 0x11c80000 0 0x4000>;
-			num-lanes = <4>;
+			num-lanes = <3>;
 			#phy-cells = <1>;
 		};
 
@@ -2145,7 +2145,7 @@
 			 * neither the vendor device tree nor the stock one names it, so the driver
 			 * picks one at run time (mtk_seninf.csi_port) and this describes them all.
 			 */
-			phys = <&csi_rx_phy PHY_TYPE_DPHY>, <&csi_rx_phy1 PHY_TYPE_DPHY>,
+			phys = <&csi_rx_phy PHY_TYPE_CPHY>, <&csi_rx_phy1 PHY_TYPE_DPHY>,
 			       <&csi_rx_phy2 PHY_TYPE_DPHY>;
 			phy-names = "csi-rx0", "csi-rx1", "csi-rx2";
 			clocks = <&camsys CLK_CAM_SENINF>, <&topckgen CLK_TOP_SENINF0>;

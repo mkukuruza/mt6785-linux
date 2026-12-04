@@ -106,7 +106,9 @@
 #define CAMSV_CLK_EN_ALL		0x8005
 #define CAMSV_FBC_MODE			BIT(16)	/* union FBC_CTRL_1, cam_regs.h */
 #define CAMSV_FBC_BIT22			BIT(22)	/* BUF_CTRL::_enable sets it after FBC_EN */
+#define CAMSV_FMT_RAW8			0
 #define CAMSV_FMT_RAW10			1
+#define CAMSV_PAK_RAW8			0
 #define CAMSV_PAK_RAW10			1
 
 /* INT_STATUS bits of this chip (cam_regs.h:80-92), read-clear (camera_isp.c:8074-8076). */
@@ -142,8 +144,8 @@
 #define CAMSV_MODULE_EN_PAK		BIT(2)
 #define CAMSV_MODULE_EN_IMGO		BIT(4)
 
-#define CAMSV_MAX_WIDTH			4208
-#define CAMSV_MAX_HEIGHT		3120
+#define CAMSV_MAX_WIDTH			4624
+#define CAMSV_MAX_HEIGHT		3472
 #define CAMSV_DEF_WIDTH			3280	/* the IMX355 full frame, measured at the seninf mux */
 #define CAMSV_DEF_HEIGHT		2464
 
@@ -209,15 +211,77 @@ static inline struct camsv_buf *to_camsv_buf(struct vb2_v4l2_buffer *vb)
 	return container_of(vb, struct camsv_buf, vb);
 }
 
-/* RAW10 as the engine packs it: four pixels in five bytes, lines 64-byte aligned. */
-static unsigned int camsv_line_bytes(u32 w)
+struct camsv_fmt {
+	u32 fourcc;
+	const char *desc;
+	bool packed_raw10;
+	u32 fmt_sel;
+	u32 pak_mode;
+};
+
+static const struct camsv_fmt camsv_formats[] = {
+	{
+		.fourcc = V4L2_PIX_FMT_MTISP_SRGGB10P,
+		.desc = "10-bit Bayer RGGB, MediaTek packed",
+		.packed_raw10 = true,
+		.fmt_sel = CAMSV_FMT_RAW10,
+		.pak_mode = CAMSV_PAK_RAW10,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_SBGGR8,
+		.desc = "8-bit Bayer BGBG/GRGR",
+		.packed_raw10 = false,
+		.fmt_sel = CAMSV_FMT_RAW8,
+		.pak_mode = CAMSV_PAK_RAW8,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_SGRBG8,
+		.desc = "8-bit Bayer GRGR/BGBG",
+		.packed_raw10 = false,
+		.fmt_sel = CAMSV_FMT_RAW8,
+		.pak_mode = CAMSV_PAK_RAW8,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_SRGGB8,
+		.desc = "8-bit Bayer RGGB/GBRG",
+		.packed_raw10 = false,
+		.fmt_sel = CAMSV_FMT_RAW8,
+		.pak_mode = CAMSV_PAK_RAW8,
+	},
+};
+
+static const struct camsv_fmt *camsv_find_fmt(u32 fourcc)
 {
-	return DIV_ROUND_UP(w * 10, 8);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(camsv_formats); i++)
+		if (camsv_formats[i].fourcc == fourcc)
+			return &camsv_formats[i];
+
+	return &camsv_formats[0];
 }
 
-static unsigned int camsv_stride(u32 w)
+static u32 camsv_fmt_sel(u32 fourcc)
 {
-	return ALIGN(camsv_line_bytes(w), 64);
+	return camsv_find_fmt(fourcc)->fmt_sel;
+}
+
+static u32 camsv_pak_mode(u32 fourcc)
+{
+	return camsv_find_fmt(fourcc)->pak_mode;
+}
+
+/* RAW10 (4 px in 5 B) or RAW8 (1 B/px), lines 64-byte aligned. */
+static unsigned int camsv_line_bytes(u32 fourcc, u32 w)
+{
+	if (camsv_find_fmt(fourcc)->packed_raw10)
+		return DIV_ROUND_UP(w * 10, 8);
+	return w;
+}
+
+static unsigned int camsv_stride(u32 fourcc, u32 w)
+{
+	return ALIGN(camsv_line_bytes(fourcc, w), 64);
 }
 
 /*
@@ -235,9 +299,11 @@ static const u16 camsv_mark[CAMSV_MARK_BYTES / 2] = {
 
 static unsigned int camsv_mark_last(struct mtk_camsv *camsv)
 {
+	u32 fourcc = camsv->cur_fmt.fmt.pix.pixelformat;
 	u32 w = camsv->cur_fmt.fmt.pix.width, h = camsv->cur_fmt.fmt.pix.height;
 
-	return camsv_stride(w) * (h - 1) + camsv_line_bytes(w) - CAMSV_MARK_BYTES;
+	return camsv_stride(fourcc, w) * (h - 1) +
+	       camsv_line_bytes(fourcc, w) - CAMSV_MARK_BYTES;
 }
 
 static void camsv_mark_buf(struct mtk_camsv *camsv, struct camsv_buf *b)
@@ -332,7 +398,7 @@ static void camsv_program_next(struct mtk_camsv *camsv)
 	camsv->latch_pending = true;
 }
 
-static void camsv_hw_start(struct mtk_camsv *camsv, u32 w, u32 h)
+static void camsv_hw_start(struct mtk_camsv *camsv, u32 fourcc, u32 w, u32 h)
 {
 	void __iomem *sv = camsv->base;
 
@@ -346,15 +412,13 @@ static void camsv_hw_start(struct mtk_camsv *camsv, u32 w, u32 h)
 	writel(CAMSV_INT_MASK, sv + CAMSV_INT_EN);
 
 	/*
-	 * TOP, as CAMSV_TOP_CTRL::_config does it: FMT_SEL, then per format (jump table .rodata
-	 * 0x2e0de) the packer mode in PAK[2:0] - FMT_SEL 1 (RAW10) gives mode 1 (0xbb20c-0xbb388),
-	 * FMT_SEL 0 mode 0, FMT_SEL 2 mode 2 - and the pixel mode in PAK[5:4] (0 = one pixel);
-	 * then 0x3b0 bit 31 cleared, 0x3c4 all ones, 0x018 |= 0x61000000 (0xbaf78-0xbb048).
-	 * comb46-50 ran packer mode 0 under FMT_SEL 1: an IMGO error every frame, nothing written.
+	 * TOP, as CAMSV_TOP_CTRL::_config does it: FMT_SEL, then per format the packer mode in
+	 * PAK[2:0] (FMT_SEL 0/1 -> PAK mode 0/1 for RAW8 / MediaTek packed RAW10) and pixel mode in
+	 * PAK[5:4] (0 = one pixel); then 0x3b0 bit 31 cleared, 0x3c4 all ones, 0x018 |= 0x61000000.
 	 */
-	writel(CAMSV_FMT_RAW10, sv + CAMSV_FMT_SEL);
+	writel(camsv_fmt_sel(fourcc), sv + CAMSV_FMT_SEL);
 	writel(CAMSV_CLK_EN_ALL, sv + CAMSV_CLK_EN);
-	writel((readl(sv + CAMSV_PAK) & ~0x37u) | CAMSV_PAK_RAW10, sv + CAMSV_PAK);
+	writel((readl(sv + CAMSV_PAK) & ~0x37u) | camsv_pak_mode(fourcc), sv + CAMSV_PAK);
 	writel(readl(sv + 0x03b0) & ~BIT(31), sv + 0x03b0);
 	writel(0xffffffff, sv + CAMSV_DMA_ERR_CTL);
 	writel(readl(sv + 0x0018) | 0x61000000, sv + 0x0018);
@@ -362,9 +426,9 @@ static void camsv_hw_start(struct mtk_camsv *camsv, u32 w, u32 h)
 	/* IMGO: one frame per buffer, the engine's per-frame header into the scratch page */
 	writel(1, sv + CAMSV_DMA_DB_EN);
 	writel(0, sv + CAMSV_IMGO_OFST);
-	writel(camsv_line_bytes(w) - 1, sv + CAMSV_IMGO_XSIZE);
+	writel(camsv_line_bytes(fourcc, w) - 1, sv + CAMSV_IMGO_XSIZE);
 	writel(h - 1, sv + CAMSV_IMGO_YSIZE);
-	writel(camsv_stride(w) | CAMSV_STRIDE_BUS_16, sv + CAMSV_IMGO_STRIDE);
+	writel(camsv_stride(fourcc, w) | CAMSV_STRIDE_BUS_16, sv + CAMSV_IMGO_STRIDE);
 	writel(0, sv + CAMSV_IMGO_CROP);
 	writel(0x80000080, sv + CAMSV_IMGO_CON);
 	writel(0x00020002, sv + CAMSV_IMGO_CON2);
@@ -465,12 +529,13 @@ static void camsv_buf_queue(struct vb2_buffer *vb)
 static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct mtk_camsv *camsv = vb2_get_drv_priv(q);
+	struct camsv_buf *b, *tmp;
 	int ret;
 
 	ret = media_pipeline_start(&camsv->subdev.entity.pads[0], &camsv->pipeline);
 	dev_info(camsv->dev, "media_pipeline_start: %d\n", ret);
 	if (ret)
-		return ret;
+		goto err_bufs;
 
 	ret = pm_runtime_resume_and_get(camsv->dev);
 	if (ret)
@@ -480,36 +545,22 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = clk_prepare_enable(camsv->main_clk);
 		dev_info(camsv->dev, "cam main clock: %d, %lu Hz\n", ret,
 			 clk_get_rate(camsv->main_clk));
+		if (ret)
+			goto err_pm;
 	}
 	if (camsv->tg_clk) {
 		ret = clk_prepare_enable(camsv->tg_clk);
 		dev_info(camsv->dev, "cam tg clock: %d, %lu Hz\n", ret,
 			 clk_get_rate(camsv->tg_clk));
+		if (ret)
+			goto err_main_clk;
 	}
 	if (camsv->gals_clk) {
 		ret = clk_prepare_enable(camsv->gals_clk);
 		dev_info(camsv->dev, "cam gals clock: %d, %lu Hz\n", ret,
 			 clk_get_rate(camsv->gals_clk));
-	}
-
-	/*
-	 * Start the chain from the source end: the receiver's s_stream() programs the CSI-2 side and
-	 * calls its own upstream, which is the sensor. Without this the engine is armed on an idle
-	 * bus - the rate that disp42 measured (0 frames, 0 interrupts).
-	 */
-	{
-		struct media_pad *remote =
-			media_pad_remote_pad_unique(&camsv->subdev.entity.pads[0]);
-
-		if (IS_ERR(remote)) {
-			dev_err(camsv->dev, "no remote pad: %ld\n", PTR_ERR(remote));
-		} else {
-			struct v4l2_subdev *sd =
-				media_entity_to_v4l2_subdev(remote->entity);
-
-			ret = v4l2_subdev_call(sd, video, s_stream, 1);
-			dev_info(camsv->dev, "s_stream upstream %s: %d\n", sd->name, ret);
-		}
+		if (ret)
+			goto err_tg_clk;
 	}
 
 	camsv->sequence = 0;
@@ -520,9 +571,30 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 	camsv->cur_buf = NULL;
 	camsv_hw_reset(camsv);
 
-	/* The vendor mask is written here, not only when a buffer happens to be armed first
-	 * (cezanne map, 5-cameras.md §3.2: INT_EN 0x0018 = 0x31871), so the engine can report a
-	 * frame even if userspace queues late. */
+	/*
+	 * Start the chain from the source end: the receiver's s_stream() programs the CSI-2 side and
+	 * calls its own upstream, which is the sensor. Propagate any failure instead of arming DMA
+	 * on a silent bus.
+	 */
+	{
+		struct media_pad *remote =
+			media_pad_remote_pad_unique(&camsv->subdev.entity.pads[0]);
+
+		if (IS_ERR(remote)) {
+			ret = PTR_ERR(remote);
+			dev_err(camsv->dev, "no remote pad: %d\n", ret);
+			goto err_clks;
+		} else {
+			struct v4l2_subdev *sd =
+				media_entity_to_v4l2_subdev(remote->entity);
+
+			ret = v4l2_subdev_call(sd, video, s_stream, 1);
+			dev_info(camsv->dev, "s_stream upstream %s: %d\n", sd->name, ret);
+			if (ret)
+				goto err_clks;
+		}
+	}
+
 	dev_info(camsv->dev, "stream on: %u buffers, %ux%u, INT_EN 0x%08x (0x%08llx)\n", count,
 		 camsv->cur_fmt.fmt.pix.width, camsv->cur_fmt.fmt.pix.height,
 		 readl(camsv->base + CAMSV_INT_EN),
@@ -532,12 +604,32 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 	camsv->status_seen = 0;
 	camsv->skip = 1;
 	camsv->unwritten = 0;
-	camsv_hw_start(camsv, camsv->cur_fmt.fmt.pix.width, camsv->cur_fmt.fmt.pix.height);
+	camsv_hw_start(camsv, camsv->cur_fmt.fmt.pix.pixelformat,
+		       camsv->cur_fmt.fmt.pix.width, camsv->cur_fmt.fmt.pix.height);
 
 	return 0;
 
+err_clks:
+	if (camsv->gals_clk)
+		clk_disable_unprepare(camsv->gals_clk);
+err_tg_clk:
+	if (camsv->tg_clk)
+		clk_disable_unprepare(camsv->tg_clk);
+err_main_clk:
+	if (camsv->main_clk)
+		clk_disable_unprepare(camsv->main_clk);
+err_pm:
+	pm_runtime_put_autosuspend(camsv->dev);
 err_pipeline:
 	media_pipeline_stop(&camsv->subdev.entity.pads[0]);
+err_bufs:
+	spin_lock_irq(&camsv->buf_lock);
+	list_splice_tail_init(&camsv->inflight, &camsv->bufs);
+	list_for_each_entry_safe(b, tmp, &camsv->bufs, list) {
+		list_del(&b->list);
+		vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_QUEUED);
+	}
+	spin_unlock_irq(&camsv->buf_lock);
 
 	return ret;
 }
@@ -611,11 +703,11 @@ static int camsv_querycap(struct file *file, void *priv, struct v4l2_capability 
 
 static int camsv_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	if (f->index >= ARRAY_SIZE(camsv_formats))
 		return -EINVAL;
 
-	f->pixelformat = V4L2_PIX_FMT_MTISP_SRGGB10P;
-	strscpy(f->description, "10-bit Bayer RGGB, MediaTek packed", sizeof(f->description));
+	f->pixelformat = camsv_formats[f->index].fourcc;
+	strscpy(f->description, camsv_formats[f->index].desc, sizeof(f->description));
 
 	return 0;
 }
@@ -632,16 +724,13 @@ static int camsv_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 static int camsv_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct v4l2_pix_format *pix = &f->fmt.pix;
+	const struct camsv_fmt *fmt = camsv_find_fmt(pix->pixelformat);
 
-	pix->width = clamp_t(u32, pix->width, 16, CAMSV_MAX_WIDTH) & ~1U;
+	/* Align width to 4 pixels so packed RAW10 lines hold whole 5-byte groups, >= mark size. */
+	pix->width = clamp_t(u32, pix->width, 32, CAMSV_MAX_WIDTH) & ~3U;
 	pix->height = clamp_t(u32, pix->height, 16, CAMSV_MAX_HEIGHT) & ~1U;
-	/*
-	 * RAW10 packed by the engine (FMT_SEL 1, packer mode 1): MediaTek's little-endian bit stream,
-	 * four pixels in five bytes, lines 64-byte aligned. Report explicit V4L2_PIX_FMT_MTISP_SRGGB10P
-	 * so userspace never confuses MediaTek packing with MIPI CSI-2 packed 10-bit Bayer.
-	 */
-	pix->pixelformat = V4L2_PIX_FMT_MTISP_SRGGB10P;
-	pix->bytesperline = camsv_stride(pix->width);
+	pix->pixelformat = fmt->fourcc;
+	pix->bytesperline = camsv_stride(fmt->fourcc, pix->width);
 	pix->sizeimage = pix->bytesperline * pix->height;
 	pix->field = V4L2_FIELD_NONE;
 	pix->colorspace = V4L2_COLORSPACE_RAW;
@@ -693,7 +782,68 @@ static const struct v4l2_file_operations camsv_fops = {
 	.unlocked_ioctl = video_ioctl2,
 };
 
-static const struct v4l2_subdev_ops camsv_subdev_ops = { };
+static const u32 camsv_mbus_codes[] = {
+	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGRBG10_1X10,
+	MEDIA_BUS_FMT_SRGGB10_1X10,
+	MEDIA_BUS_FMT_SBGGR8_1X8,
+	MEDIA_BUS_FMT_SGRBG8_1X8,
+	MEDIA_BUS_FMT_SRGGB8_1X8,
+};
+
+static int camsv_subdev_enum_mbus_code(struct v4l2_subdev *sd,
+				       struct v4l2_subdev_state *state,
+				       struct v4l2_subdev_mbus_code_enum *code)
+{
+	if (code->index >= ARRAY_SIZE(camsv_mbus_codes))
+		return -EINVAL;
+	code->code = camsv_mbus_codes[code->index];
+	return 0;
+}
+
+static int camsv_subdev_get_fmt(struct v4l2_subdev *sd,
+				struct v4l2_subdev_state *state,
+				struct v4l2_subdev_format *fmt)
+{
+	struct mtk_camsv *camsv = container_of(sd, struct mtk_camsv, subdev);
+
+	fmt->format = camsv->mbus_fmt;
+	return 0;
+}
+
+static int camsv_subdev_set_fmt(struct v4l2_subdev *sd,
+				struct v4l2_subdev_state *state,
+				struct v4l2_subdev_format *fmt)
+{
+	struct mtk_camsv *camsv = container_of(sd, struct mtk_camsv, subdev);
+	unsigned int i;
+	u32 code = camsv_mbus_codes[0];
+
+	for (i = 0; i < ARRAY_SIZE(camsv_mbus_codes); i++) {
+		if (camsv_mbus_codes[i] == fmt->format.code) {
+			code = fmt->format.code;
+			break;
+		}
+	}
+
+	fmt->format.code = code;
+	fmt->format.width = clamp_t(u32, fmt->format.width, 32, CAMSV_MAX_WIDTH) & ~3U;
+	fmt->format.height = clamp_t(u32, fmt->format.height, 16, CAMSV_MAX_HEIGHT) & ~1U;
+	fmt->format.field = V4L2_FIELD_NONE;
+	camsv->mbus_fmt = fmt->format;
+
+	return 0;
+}
+
+static const struct v4l2_subdev_pad_ops camsv_subdev_pad_ops = {
+	.enum_mbus_code = camsv_subdev_enum_mbus_code,
+	.get_fmt = camsv_subdev_get_fmt,
+	.set_fmt = camsv_subdev_set_fmt,
+};
+
+static const struct v4l2_subdev_ops camsv_subdev_ops = {
+	.pad = &camsv_subdev_pad_ops,
+};
 
 /* ---- interrupt ---- */
 
@@ -834,20 +984,23 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, camsv);
 
 	camsv->cur_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	camsv->cur_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MTISP_SRGGB10P;
 	camsv->cur_fmt.fmt.pix.width = CAMSV_DEF_WIDTH;
 	camsv->cur_fmt.fmt.pix.height = CAMSV_DEF_HEIGHT;
 	camsv_try_fmt(NULL, NULL, &camsv->cur_fmt);
 
+	camsv->mbus_fmt.code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	camsv->mbus_fmt.width = CAMSV_DEF_WIDTH;
+	camsv->mbus_fmt.height = CAMSV_DEF_HEIGHT;
+	camsv->mbus_fmt.field = V4L2_FIELD_NONE;
+
 	camsv->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	camsv->queue.io_modes = VB2_MMAP | VB2_DMABUF;
 	/*
-	 * vb2_queue_init() warns when the timestamp flavour is left UNKNOWN
-	 * (videobuf2-v4l2.c:909-911) and fails the probe with -EINVAL: a capture queue has to say
-	 * where its timestamps come from. The engine's frame-done interrupt takes ktime_get_ns(),
-	 * so they are monotonic and start-of-frame.
+	 * Frame-done IRQ records ktime_get_ns() after completion, so timestamps are end-of-frame.
 	 */
 	camsv->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC |
-				       V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+				       V4L2_BUF_FLAG_TSTAMP_SRC_EOF;
 	camsv->queue.drv_priv = camsv;
 	camsv->queue.buf_struct_size = sizeof(struct camsv_buf);
 	camsv->queue.ops = &camsv_queue_ops;

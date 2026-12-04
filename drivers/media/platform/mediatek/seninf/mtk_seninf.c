@@ -39,6 +39,7 @@
 #include <linux/seq_file.h>
 #include <linux/sysfs.h>
 #include <media/v4l2-async.h>
+#include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
 
 #include "../cam/mtk_cam_core.h"
@@ -101,7 +102,11 @@
  * a MIPI switch onto one port, and which one cannot be read from any source we have. A module
  * parameter lets one boot try every port: 0 = instance 1 (base + 0x0), 1 and 2 the next ones.
  */
-static int csi_port = 2;
+/*
+ * HAL CSI port to program: -1 derives the port from the streaming sensor (HAL port 0 / SENINF1 /
+ * CSI0 for C-PHY, HAL port 2 / SENINF5 / CSI2 for D-PHY); 0..2 forces a port manually.
+ */
+static int csi_port = -1;
 module_param(csi_port, int, 0644);
 
 /* Written by the sweep: the receiver the driver serves, and the parameter's own value. */
@@ -135,11 +140,11 @@ module_param(probe_sensors, bool, 0644);
 MODULE_PARM_DESC(probe_sensors,
 		 "if a stream sees no packet after 500 ms, start the other sensor on this receiver once");
 
-static int cam_mux = 2;	/* measured: cam mux 2 feeds camsv1 at 0x1a050000 (comb45) */
+static int cam_mux = 1;	/* stock routes OV64B40 via cam mux 1 <- seninf mux 0 (SENINF1) */
 module_param(cam_mux, int, 0644);
 MODULE_PARM_DESC(cam_mux, "camera mux (0..10) whose source is set to this receiver's seninf mux; read at every stream on");
 
-static bool scan_ports = true;
+static bool scan_ports = false;
 module_param(scan_ports, bool, 0644);
 MODULE_PARM_DESC(scan_ports,
 		 "program all three CSI ports and receivers, not only the selected one");
@@ -158,7 +163,7 @@ MODULE_PARM_DESC(sensor_pad,
 MODULE_PARM_DESC(mipi_sel_force,
 		 "force the MIPI switch level at stream on: -1 = device tree, 0 or 1 = force");
 MODULE_PARM_DESC(csi_port,
-		 "HAL CSI port to program (0 = PORT_0, 1 = PORT_1, 2 = PORT_2, the default: the stock HAL puts imx355 and ov13b10 there); read at every stream on");
+		 "HAL CSI port override (-1 = auto from active upstream bus: 0 C-PHY, 2 D-PHY; 0..2 force)");
 
 /*
  * The stock HAL's own CSI table (SeninfDrvImp::getCSIInfo, libcam.halsensor.so 0x31d10, table at
@@ -208,6 +213,9 @@ struct mtk_seninf {
 	/* Its zero-based index, 0..4, so late work can find the top route again. */
 	unsigned int cur_idx;
 	unsigned int cur_port;	/* the HAL CSI port (0..2) of the running stream */
+	bool cur_cphy;		/* true when active upstream sensor uses C-PHY */
+	int active_sink_pad;	/* last sink pad configured via set_fmt, or -1 */
+	struct v4l2_mbus_framefmt fmt;
 	/* The block's physical base, so logs can name absolute addresses. */
 	phys_addr_t base_pa;
 	struct dentry *debugfs;
@@ -240,10 +248,41 @@ static struct media_pad *mtk_seninf_sink_pad(struct mtk_seninf *seninf, unsigned
 	return media_pad_remote_pad_unique(&seninf->sd.entity.pads[pad]);
 }
 
-/* The upstream pad of this stream: the sink pad the parameter names, or the first one. */
+/*
+ * The upstream pad of this stream:
+ * 1) explicit sensor_pad module param, when >= 0;
+ * 2) if exactly one sensor sink pad (0, 1, 3) has an enabled media link, use it;
+ * 3) otherwise prefer active_sink_pad (updated by set_fmt) or fall back to pad 0.
+ */
 static struct media_pad *mtk_seninf_upstream(struct mtk_seninf *seninf)
 {
-	return mtk_seninf_sink_pad(seninf, sensor_pad < 0 ? 0 : sensor_pad);
+	static const unsigned int sink_pads[] = { 0, 1, 3 };
+	struct media_pad *found = NULL;
+	unsigned int i, count = 0;
+
+	if (sensor_pad >= 0)
+		return mtk_seninf_sink_pad(seninf, sensor_pad);
+
+	for (i = 0; i < ARRAY_SIZE(sink_pads); i++) {
+		unsigned int p = sink_pads[i];
+		struct media_pad *remote;
+
+		if (p >= mtk_seninf_pads(seninf))
+			continue;
+		remote = media_pad_remote_pad_unique(&seninf->sd.entity.pads[p]);
+		if (!IS_ERR(remote)) {
+			found = remote;
+			count++;
+		}
+	}
+
+	if (count == 1)
+		return found;
+
+	if (seninf->active_sink_pad >= 0)
+		return mtk_seninf_sink_pad(seninf, seninf->active_sink_pad);
+
+	return mtk_seninf_sink_pad(seninf, 0);
 }
 
 static int mtk_seninf_runtime_resume(struct device *dev)
@@ -435,8 +474,6 @@ static const struct {
 	{ 0x0400, 0x03020000, "cam mux ctrl 0" },
 	{ 0x0410, 0x00000012, "cam mux enable: mux 1 and 4" },
 	{ 0x04a0, 0x8000030c, "cam mux irq enable" },
-	{ 0x4a10, 0x00000006, "instance 5 csi2 +0x10" },
-	{ 0x4d04, 0x001f0200, "instance 5 mux inten" },
 };
 
 /* Every address the stock dump holds for this window, in its order. */
@@ -602,7 +639,8 @@ static const unsigned int mtk_seninf_sweep_lanes[] = { 1, 2, 3, 4 };
 static void mtk_seninf_sweep(void)
 {
 	unsigned int p, m, s, sels;
-	unsigned int live = clamp(csi_port, 0, 2);
+	unsigned int live = (csi_port >= 0 && csi_port <= 2) ?
+		csi_port : seninf_sweep->cur_port;
 	int switch_keep = 0;
 
 	if (!seninf_sweep)
@@ -845,10 +883,13 @@ static void mtk_seninf_late_counters(struct work_struct *work)
 		void __iomem *in = seninf_inst(seninf);
 		u32 top = mtk_seninf_top_offset(seninf->cur_port);
 		u32 mask = readl(in + 0x0a00);
+		u32 top_val = seninf->cur_cphy ?
+			((readl(seninf->base + top) & ~0x1u) | 0x2u) :
+			((readl(seninf->base + top) & ~0x2u) | 0x1u);
 		int cur, flipped;
 
 		writel(mask, in + 0x0a00);
-		writel((readl(seninf->base + top) & ~0x2u) | 0x1u, seninf->base + top);
+		writel(top_val, seninf->base + top);
 		msleep(80);
 		dev_info(seninf->dev,
 			 "stage 1, route re-asserted after the sensor started: pkt %u int 0x%08x FSM 0x%08x\n",
@@ -901,58 +942,72 @@ module_param(lanes_override, int, 0644);
 MODULE_PARM_DESC(lanes_override,
 		 "force the receiver's data lanes: 0 = device tree, 1..4 = that many");
 
-static unsigned int mtk_seninf_lanes(struct mtk_seninf *seninf)
+static void mtk_seninf_upstream_bus(struct mtk_seninf *seninf, bool *cphy,
+				    unsigned int *lanes)
 {
+	struct v4l2_fwnode_endpoint ep = { .bus_type = 0 };
 	struct media_pad *remote;
 	struct v4l2_subdev *src;
-	struct fwnode_handle *ep;
-	u32 lanes[4];
-	int n;
+	struct fwnode_handle *fwnode;
 
-	if (lanes_override >= 1 && lanes_override <= 4)
-		return lanes_override;
+	*cphy = false;
+	*lanes = (lanes_override >= 1 && lanes_override <= 4) ? lanes_override : 4;
 
 	remote = mtk_seninf_upstream(seninf);
 	if (IS_ERR(remote))
-		return 4;
+		return;
 	src = media_entity_to_v4l2_subdev(remote->entity);
 	if (!src->dev || !src->dev->fwnode)
-		return 4;
+		return;
 
-	ep = fwnode_graph_get_endpoint_by_id(src->dev->fwnode, 0, 0,
-					     0);
-	if (!ep)
-		return 4;
+	fwnode = fwnode_graph_get_endpoint_by_id(src->dev->fwnode, 0, 0, 0);
+	if (!fwnode)
+		return;
 
-	n = fwnode_property_count_u32(ep, "data-lanes");
-	if (n <= 0 || n > (int)ARRAY_SIZE(lanes) ||
-	    fwnode_property_read_u32_array(ep, "data-lanes", lanes, n)) {
-		fwnode_handle_put(ep);
-		return 4;
+	if (!v4l2_fwnode_endpoint_parse(fwnode, &ep)) {
+		*cphy = (ep.bus_type == V4L2_MBUS_CSI2_CPHY);
+		if (!(lanes_override >= 1 && lanes_override <= 4) &&
+		    ep.bus.mipi_csi2.num_data_lanes >= 1 &&
+		    ep.bus.mipi_csi2.num_data_lanes <= 4)
+			*lanes = ep.bus.mipi_csi2.num_data_lanes;
 	}
-	fwnode_handle_put(ep);
-
-	return n;
+	fwnode_handle_put(fwnode);
 }
 
 static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
-	int port = clamp(csi_port, 0, 2);
-	unsigned int seninf_idx = csi_ports[port].seninf_index;
-	unsigned int phy_idx = csi_ports[port].phy_index;
+	bool cphy = false;
+	unsigned int lanes = 4;
+	int port;
+	unsigned int seninf_idx;
+	unsigned int phy_idx;
+	void __iomem *inst;
+	int ret;
+
+	if (enable)
+		mtk_seninf_upstream_bus(seninf, &cphy, &lanes);
+	else
+		cphy = seninf->cur_cphy;
+
+	if (csi_port >= 0 && csi_port <= 2)
+		port = csi_port;
+	else
+		port = cphy ? 0 : 2;
+
+	seninf_idx = csi_ports[port].seninf_index;
+	phy_idx = csi_ports[port].phy_index;
 
 	/* The receiver may be forced independently of the analogue port, for the cross sweep. */
 	if (rx_index >= 0 && rx_index <= 4)
 		seninf_idx = rx_index;
-	/* Every per-instance access goes through this base: the sensor is on SENINF5, not SENINF1. */
-	void __iomem *inst = seninf->base + 0x1000 * seninf_idx;
+	inst = seninf->base + 0x1000 * seninf_idx;
 
 	seninf->inst = inst;
 	seninf->cur_idx = seninf_idx;
 	seninf->cur_port = port;
+	seninf->cur_cphy = cphy;
 	seninf->inst_pa = seninf->base_pa + 0x1000 * seninf_idx;
-	int ret;
 
 	if (!enable) {
 		/* Stop the upstream first, then the receiver, the reverse of the start order. */
@@ -981,8 +1036,9 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		if (seninf->phy[phy_idx])
 			phy_power_off(seninf->phy[phy_idx]);
 		pm_runtime_put_autosuspend(seninf->dev);
-		dev_info(seninf->dev, "stream off: packet cnt %u, err cnt %u\n",
-			 readl(seninf->base + SENINF_CSI2_PACKET_CNT));
+		dev_info(seninf->dev, "stream off: packet cnt %u, irq status 0x%08x\n",
+			 readl(inst + SENINF_CSI2_PACKET_CNT),
+			 readl(inst + SENINF_CSI2_IRQ_STATUS));
 		return 0;
 	}
 
@@ -1036,7 +1092,7 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	{
 		void __iomem *in = seninf->base + 0x1000 * seninf_idx;
 		struct { u32 off; u32 val; const char *what; } seq[] = {
-			{ 0x0a00, 0x0000000f, "CSI2 lane enables (sticky)" },
+			{ 0x0a00, (1u << lanes) - 1, "CSI2 lane enables (sticky)" },
 			{ 0x0d00, 0x00000001, "seninf mux enable" },
 		};
 		unsigned int i;
@@ -1095,21 +1151,32 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 			 * measured the checker then agreeing with the frame (0x528 = 0x09a00cd0); it did not
 			 * end the camsv's IMGO error, which was the packer mode (comb51, isolated comb52iso).
 			 */
+			/*
+			 * Configure the cam mux checker: pixel mode 2 for C-PHY (stock 0x510 resets to 2),
+			 * or 0 (one pixel/clock) for D-PHY; and expected size width | height << 16.
+			 */
 			{
 				struct media_pad *remote = mtk_seninf_upstream(seninf);
 				struct v4l2_subdev_format f = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
 
-				writel(readl(cmux + 0x100 + 0x10 * n) & ~0x3u, cmux + 0x100 + 0x10 * n);
+				if (cphy)
+					writel((readl(cmux + 0x100 + 0x10 * n) & ~0x3u) | 0x2u,
+					       cmux + 0x100 + 0x10 * n);
+				else
+					writel(readl(cmux + 0x100 + 0x10 * n) & ~0x3u,
+					       cmux + 0x100 + 0x10 * n);
 				if (!IS_ERR(remote)) {
 					f.pad = remote->index;
 					if (!v4l2_subdev_call_state_active(media_entity_to_v4l2_subdev(remote->entity),
-									  pad, get_fmt, &f))
+									  pad, get_fmt, &f)) {
+						seninf->fmt = f.format;
 						writel(f.format.width | f.format.height << 16,
 						       cmux + 0x104 + 0x10 * n);
+					}
 				}
 				dev_info(seninf->dev, "cam mux %u checker: mode 0x%08x, size 0x%08x (%ux%u)\n",
 					 n, readl(cmux + 0x100 + 0x10 * n), readl(cmux + 0x104 + 0x10 * n),
-					 f.format.width, f.format.height);
+					 seninf->fmt.width, seninf->fmt.height);
 			}
 
 			dev_info(seninf->dev,
@@ -1163,31 +1230,28 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 	 * write that was refused.
 	 */
 	{
-		unsigned int lanes = mtk_seninf_lanes(seninf);
+		bool mode2 = cphy || csi2_enable;
 		struct { u32 off; u32 val; const char *what; } seq[] = {
 			{ 0x0a10, readl(inst + 0x0a10) | 0x100, "CSI2 +0x10 bit 8" },
-			/*
-			 * The HAL's mode-2 branch also sets bit 1 here
-			 * (hal_csirx_seninf_csi2_setting, libcam.halsensor.so :0x32784-:0x32794), and mode 2 is
-			 * the C-PHY path the OV64B40 needs - that is what csi2_enable now selects, together with
-			 * bit 0 of +0x04 below.
-			 */
-			/* the HAL clears bits 7:0 first (:0x3277c), then 10:8 on the D-PHY path */
-			{ 0x0a08, csi2_enable ? ((readl(inst + 0x0a08) & ~0x7ff) | 0x2) :
-				(readl(inst + 0x0a08) & ~0x7ff),
-			  csi2_enable ? "CSI2 +0x08 mode-2 bit 1 set" :
-					"CSI2 +0x08 mode bits cleared" },
-			{ 0x0a04, csi2_enable ? (readl(inst + 0x0a04) | 1) :
-				(readl(inst + 0x0a04) & ~1),
-			  csi2_enable ? "CSI2 +0x04 mode-2 enable ON" :
-					"CSI2 +0x04 (mode-2 enable off)" },
+			{ 0x0a08, mode2 ? ((readl(inst + 0x0a08) & ~0x7ffu) | (cphy ? 0x402u : 0x2u)) :
+				(readl(inst + 0x0a08) & ~0x7ffu),
+			  cphy ? "CSI2 +0x08 C-PHY mode-2 0x402" :
+				 (mode2 ? "CSI2 +0x08 mode-2 bit 1 set" :
+					  "CSI2 +0x08 mode bits cleared") },
+			{ 0x0a04, mode2 ? (readl(inst + 0x0a04) | 1u) :
+				(readl(inst + 0x0a04) & ~1u),
+			  mode2 ? "CSI2 +0x04 mode-2 enable ON" :
+				  "CSI2 +0x04 (mode-2 enable off)" },
+			{ 0x0a20, cphy ? 0x002b0011u : 0u, "CSI2 +0x20 C-PHY word 0" },
+			{ 0x0a28, cphy ? 0x002b0111u : 0u, "CSI2 +0x28 C-PHY word 1" },
 			{ 0x0ac0, readl(inst + 0x0ac0) | 0x80000000, "CSI2 +0xc0 bit 31" },
 			{ 0x0a00, (1u << lanes) - 1, "CSI2 lane mask" },
 		};
 		unsigned int i;
 
-		dev_info(seninf->dev, "csi2: instance %u at 0x%08llx, %u data lanes\n",
-			 seninf_idx + 1, (unsigned long long)seninf->inst_pa, lanes);
+		dev_info(seninf->dev, "csi2: instance %u at 0x%08llx, %u data %s\n",
+			 seninf_idx + 1, (unsigned long long)seninf->inst_pa, lanes,
+			 cphy ? "trios (C-PHY)" : "lanes (D-PHY)");
 		for (i = 0; i < ARRAY_SIZE(seq); i++) {
 			writel(seq[i].val, inst + seq[i].off);
 			dev_info(seninf->dev, "csi2 %s: +0x%03x = 0x%08x -> 0x%08x\n",
@@ -1226,7 +1290,7 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		u32 before, want;
 
 		before = readl(seninf->base + top_off);
-		want = (before & ~0x2u) | 0x1u;
+		want = cphy ? ((before & ~0x1u) | 0x2u) : ((before & ~0x2u) | 0x1u);
 		writel(want, seninf->base + top_off);
 
 		dev_info(seninf->dev,
@@ -1249,12 +1313,20 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		void __iomem *m = inst + 0x0d00;
 		u32 c1 = readl(m + 0x04), c0;
 
-		writel((c1 & ~0x30fu) | 0x8, m + 0x04);
+		if (cphy) {
+			writel((c1 & ~0x30fu) | (0x2u << 8) | 0x8u, m + 0x04);
+			if (seninf->fmt.width && seninf->fmt.height)
+				writel(seninf->fmt.width | (seninf->fmt.height << 16),
+				       inst + 0x0d20);
+			writel(0x02410000u, inst + 0x0d28);
+		} else {
+			writel((c1 & ~0x30fu) | 0x8u, m + 0x04);
+		}
 		c0 = readl(m);
 		writel(c0 | 0x6 | 0x1, m);
 		writel((c0 | 0x1) & ~0x6u, m);
-		dev_info(seninf->dev, "mux ctrl: +0xd04 0x%08x -> 0x%08x, +0xd00 0x%08x -> 0x%08x\n",
-			 c1, readl(m + 0x04), c0, readl(m));
+		dev_info(seninf->dev, "mux ctrl: +0xd04 0x%08x -> 0x%08x, +0xd00 0x%08x -> 0x%08x, +0xd20 0x%08x\n",
+			 c1, readl(m + 0x04), c0, readl(m), readl(inst + 0x0d20));
 	}
 
 	/* The top mux word and every mux enabled, plus the read-only window dumps. */
@@ -1315,7 +1387,8 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 					phy_power_on(seninf->phy[ph]);
 			}
 			writel(0xf, in + 0x0a00);
-			writel((readl(seninf->base + top) & ~0x2u) | 0x1u,
+			writel(cphy ? ((readl(seninf->base + top) & ~0x1u) | 0x2u) :
+				      ((readl(seninf->base + top) & ~0x2u) | 0x1u),
 			       seninf->base + top);
 			dev_info(seninf->dev,
 				 "scan: port %u instance %u mask 0x%08x top +0x%02x 0x%08x pkt %u\n",
@@ -1345,40 +1418,7 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		 readl(seninf->base + 0x0404), readl(seninf->base + 0x0408),
 		 readl(seninf->base + 0x0d00));
 
-	/*
-	 * The receiver is programmed; now the sensor that feeds it has to transmit. Each entity in
-	 * the chain starts the one upstream of it, so the cascade stops at the sensor.
-	 */
-	{
-		struct media_pad *remote = mtk_seninf_upstream(seninf);
-		int src_ret;
-
-		if (IS_ERR(remote)) {
-			dev_info(seninf->dev, "no upstream sensor on the sink pad: %ld\n",
-				 PTR_ERR(remote));
-		} else {
-			struct v4l2_subdev *src =
-				media_entity_to_v4l2_subdev(remote->entity);
-
-			src_ret = v4l2_subdev_call(src, video, s_stream, 1);
-			dev_info(seninf->dev, "s_stream upstream %s: %d\n", src->name,
-				 src_ret);
-		}
-	}
-
-	/*
-	 * The reference taken at the top of this function is held until s_stream(0): releasing it here
-	 * is what let the device autosuspend 100 ms into a live stream, and it left the put at stop
-	 * without a matching get (the "Runtime PM usage count underflow" the phone logged).
-	 */
-	dev_info(seninf->dev, "stream on holds the receiver: pm usage %d\n",
-		 pm_runtime_active(seninf->dev));
-
-	/*
-	 * The switch position belongs to the sensor that is streaming: the state is read from that
-	 * sensor's own node (`mipi-sel-level`, 0 for the MAIN2 side, 1 for the SUB side) and then
-	 * driven before the sensor is started, with the value logged.
-	 */
+	/* Drive board MIPI switch before the upstream sensor starts streaming. */
 	{
 		struct media_pad *remote = mtk_seninf_upstream(seninf);
 
@@ -1400,9 +1440,65 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		}
 	}
 
+	/*
+	 * The receiver is programmed; now the sensor that feeds it has to transmit. Each entity in
+	 * the chain starts the one upstream of it, so the cascade stops at the sensor.
+	 */
+	{
+		struct media_pad *remote = mtk_seninf_upstream(seninf);
+		int src_ret;
+
+		if (IS_ERR(remote)) {
+			dev_err(seninf->dev, "no upstream sensor on the sink pad: %ld\n",
+				PTR_ERR(remote));
+			src_ret = PTR_ERR(remote);
+		} else {
+			struct v4l2_subdev *src =
+				media_entity_to_v4l2_subdev(remote->entity);
+
+			src_ret = v4l2_subdev_call(src, video, s_stream, 1);
+			dev_info(seninf->dev, "s_stream upstream %s: %d\n", src->name,
+				 src_ret);
+		}
+		if (src_ret) {
+			writel(0, inst + SENINF_CSI2_EN);
+			if (seninf->phy[phy_idx])
+				phy_power_off(seninf->phy[phy_idx]);
+			pm_runtime_put_autosuspend(seninf->dev);
+			return src_ret;
+		}
+	}
+
+	/*
+	 * The reference taken at the top of this function is held until s_stream(0): releasing it here
+	 * is what let the device autosuspend 100 ms into a live stream, and it left the put at stop
+	 * without a matching get (the "Runtime PM usage count underflow" the phone logged).
+	 */
+	dev_info(seninf->dev, "stream on holds the receiver: pm usage %d\n",
+		 pm_runtime_active(seninf->dev));
+
 	/* And once more half a second later, when the sensor has really been transmitting. */
 	schedule_delayed_work(&seninf->late_counters, msecs_to_jiffies(500));
 
+	return 0;
+}
+
+static const u32 mtk_seninf_mbus_codes[] = {
+	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGRBG10_1X10,
+	MEDIA_BUS_FMT_SRGGB10_1X10,
+	MEDIA_BUS_FMT_SBGGR8_1X8,
+	MEDIA_BUS_FMT_SGRBG8_1X8,
+	MEDIA_BUS_FMT_SRGGB8_1X8,
+};
+
+static int mtk_seninf_enum_mbus_code(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_mbus_code_enum *code)
+{
+	if (code->index >= ARRAY_SIZE(mtk_seninf_mbus_codes))
+		return -EINVAL;
+	code->code = mtk_seninf_mbus_codes[code->index];
 	return 0;
 }
 
@@ -1410,10 +1506,34 @@ static int mtk_seninf_get_fmt(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_state *state,
 			      struct v4l2_subdev_format *fmt)
 {
-	fmt->format.code = MEDIA_BUS_FMT_SBGGR10_1X10;
-	fmt->format.width = 1920;
-	fmt->format.height = 1080;
+	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+
+	fmt->format = seninf->fmt;
+	return 0;
+}
+
+static int mtk_seninf_set_fmt(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *state,
+			      struct v4l2_subdev_format *fmt)
+{
+	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+	unsigned int i;
+	u32 code = mtk_seninf_mbus_codes[0];
+
+	for (i = 0; i < ARRAY_SIZE(mtk_seninf_mbus_codes); i++) {
+		if (mtk_seninf_mbus_codes[i] == fmt->format.code) {
+			code = fmt->format.code;
+			break;
+		}
+	}
+
+	fmt->format.code = code;
+	fmt->format.width = clamp_t(u32, fmt->format.width, 32, 4640);
+	fmt->format.height = clamp_t(u32, fmt->format.height, 16, 3488);
 	fmt->format.field = V4L2_FIELD_NONE;
+	seninf->fmt = fmt->format;
+	if (fmt->pad < mtk_seninf_pads(seninf) && fmt->pad != MTK_SENINF_PAD_SOURCE)
+		seninf->active_sink_pad = fmt->pad;
 
 	return 0;
 }
@@ -1423,7 +1543,9 @@ static const struct v4l2_subdev_video_ops mtk_seninf_video_ops = {
 };
 
 static const struct v4l2_subdev_pad_ops mtk_seninf_pad_ops = {
+	.enum_mbus_code = mtk_seninf_enum_mbus_code,
 	.get_fmt = mtk_seninf_get_fmt,
+	.set_fmt = mtk_seninf_set_fmt,
 };
 
 static const struct v4l2_subdev_ops mtk_seninf_subdev_ops = {
@@ -1443,6 +1565,11 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	seninf->dev = dev;
+	seninf->active_sink_pad = -1;
+	seninf->fmt.code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	seninf->fmt.width = 4624;
+	seninf->fmt.height = 3472;
+	seninf->fmt.field = V4L2_FIELD_NONE;
 	seninf->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(seninf->base))
 		return PTR_ERR(seninf->base);

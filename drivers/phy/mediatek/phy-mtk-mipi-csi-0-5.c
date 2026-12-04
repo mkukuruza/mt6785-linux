@@ -218,6 +218,9 @@ static void mtk_mipi_phy_lanes(struct device *dev, void __iomem *base, bool on)
 		 readl(base + 0x18), a, readl(base + CSIXB_OFFSET + 0x18), b, i);
 }
 
+#define MIPI_RX_DPHY_PAGE	0x2000
+#define MIPI_RX_CPHY_PAGE_OFF	0x3000
+
 /*
  * The block's own state, half a second after it was powered on and - because this runs from
  * power_on - while the sensor is transmitting. The vendor reads the analog state through a debug
@@ -231,9 +234,12 @@ static void mtk_mipi_phy_status_work(struct work_struct *work)
 	struct mtk_mipi_cdphy_port *port =
 		container_of(to_delayed_work(work), struct mtk_mipi_cdphy_port, status_work);
 	void __iomem *base = port->base;
+	void __iomem *dphy_pg = base + MIPI_RX_DPHY_PAGE;
+	void __iomem *cphy_pg = base + MIPI_RX_CPHY_PAGE_OFF;
 	unsigned int sel, half;
 
-	dev_info(port->dev, "status: num_lanes %u type %u\n", port->num_lanes, port->type);
+	dev_info(port->dev, "status: num_lanes %u type %u mode %u\n",
+		 port->num_lanes, port->type, port->mode);
 
 	for (half = 0; half < 2; half++) {
 		void __iomem *h = base + half * CSIXB_OFFSET;
@@ -245,6 +251,11 @@ static void mtk_mipi_phy_status_work(struct work_struct *work)
 			 readl(h + 0x24), readl(h + 0x40), readl(h + 0x48),
 			 readl(h + 0x80), readl(h + 0xa8));
 	}
+
+	dev_info(port->dev,
+		 "status pages: dphy +0x00 %08x +0x04 %08x +0x20 %08x, cphy +0x00 %08x +0x18 %08x\n",
+		 readl(dphy_pg + 0x00), readl(dphy_pg + 0x04), readl(dphy_pg + 0x20),
+		 readl(cphy_pg + 0x00), readl(cphy_pg + 0x18));
 
 	/*
 	 * The whole debug selector range, not only the four codes the HAL's D-PHY helper builds: that
@@ -288,10 +299,7 @@ static void mtk_mipi_phy_status_work(struct work_struct *work)
  * comb41 streamed, i.e. nothing had programmed it. Until comb42 these writes went to the A and B
  * analogue pages (base + 0x0000/0x1000), whose 0x00/0x04/0x20..0x2c are other registers.
  */
-#define MIPI_RX_DPHY_PAGE	0x2000
-#define MIPI_RX_CPHY_PAGE_OFF	0x3000
-
-/* hal_csirx_dphy_init (0x32078): 0x20..0x2c, bits 23:16 = 0x20, bits 11:8 = 4, bit 29. */
+/* hal_csirx_dphy_init (0x32078): 0x20..0x2c, bits 23:16 = 0x20, bits 11:8 = 4, bits 29:28 = 3. */
 static void mtk_mipi_phy_dphy_init_bank(struct device *dev, void __iomem *base)
 {
 	void __iomem *w = base + MIPI_RX_DPHY_PAGE;
@@ -302,7 +310,7 @@ static void mtk_mipi_phy_dphy_init_bank(struct device *dev, void __iomem *base)
 
 		v = (v & ~0xff0000u) | (0x20u << 16);
 		v = (v & ~0xf00u) | 0x400u;
-		v |= BIT(29);
+		v |= BIT(29) | BIT(28);
 		writel(v, w + off);
 	}
 	dev_info(dev, "dphy page init: 0x20 %08x 0x24 %08x 0x28 %08x 0x2c %08x\n",
@@ -655,22 +663,27 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	 * CSIXB_LNR0 --> D1
 	 * CSIXB_LNR1 --> D3
 	 */
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
+	if (port->type != CDPHY || port->mode != CPHY) {
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, 1);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
 
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
-			     RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
-			     RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
-			     RG_CSIXA_DPHY_L2_CKMODE_EN, 0);
-	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
+		mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
+				     RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
+		mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
+				     RG_CSIXA_DPHY_L0_CKSEL, 1);
+		mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
+				     RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
+		mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
+				     RG_CSIXA_DPHY_L1_CKSEL, 1);
+		mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
+				     RG_CSIXA_DPHY_L2_CKMODE_EN, 0);
+		mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
+				     RG_CSIXA_DPHY_L2_CKSEL, 1);
+	}
 
 	/* Byte clock invert */
 	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, 1);
@@ -690,8 +703,9 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	else
 		mtk_phy_csi_dphy_ana_eq_tune(base);
 
-	/* End ANA EQ tuning */
-	mtk_phy_set_bits(base + MIPI_RX_ANA40_CSIXA, 0x90);
+	/* End ANA EQ tuning (D-PHY only; stock C-PHY leaves ANA40 at 0) */
+	if (!(port->type == CDPHY && port->mode == CPHY))
+		mtk_phy_set_bits(base + MIPI_RX_ANA40_CSIXA, 0x90);
 
 	/*
 	 * The HAL's analogue init (replaces MT8365's RG_CSIXA_RESERVE = 0x40 in 0x24, which the MT6785 HAL
@@ -772,7 +786,7 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 		 stock_analog, KBUILD_MODNAME);
 	dev_info(&phy->dev, "  /sys/module/%s/parameters/stock_analog before streaming\n",
 		 KBUILD_MODNAME);
-	if (stock_analog)
+	if (stock_analog && !(port->type == CDPHY && port->mode == CPHY))
 		mtk_mipi_phy_stock_analog(&phy->dev, base, port->base_pa);
 
 	/* and the receivers of the lanes themselves, then the HAL's ready flag */

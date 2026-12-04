@@ -18,12 +18,9 @@
  * tables/ov64b40semco_tables.h and copied from there in the vendor's order:
  * the 938-write init table and the 160-write capture table for 4624x3472.
  *
- * What this driver does NOT do: stream. The part is C-PHY and neither the PHY
- * driver nor the SENINF driver can program C-PHY yet (see the camera report),
- * so the driver refuses to start a stream with a message that says exactly
- * that, instead of starting one that cannot work. Everything else - power,
- * clock, reset, identification, formats, controls, the register tables - is
- * complete, and the stream path is one call away once C-PHY exists.
+ * What this driver does: powers, clocks, identifies, exposes V4L2 controls/formats and
+ * streams the 938-write init sequence plus the 160-write 4624x3472 capture table on
+ * either a 3-trio C-PHY bus (this board) or a D-PHY host.
  */
 
 #include <linux/clk.h>
@@ -484,14 +481,16 @@ static const struct cci_reg_sequence ov64b40_mode_4624x3472_regs[] = {
 };
 
 /*
- * 4624x3472 at 15 fps, from the vendor's own timing: pixel clock 115.2 MHz,
- * line length 936, frame length 4102.
+ * 4624x3472 vendor capture mode: 0x380c:0x380d programs HTS=936 internal multi-pixel ticks and
+ * VTS=4102 (15 fps). V4L2_CID_HBLANK is expressed in pixel-rate clocks (pixel_rate = 570 MHz *
+ * 16/7 * 3 / 10 = ~390.86 MP/s in C-PHY mode -> 5616 px/line = 6 * 936 keeps HBLANK positive
+ * and provides realistic LP line headroom until measured on silicon).
  */
 static const struct ov64b40_mode ov64b40_modes[] = {
 	{
 		.width = OV64B40_NATIVE_WIDTH,
 		.height = OV64B40_NATIVE_HEIGHT,
-		.hts = 936,
+		.hts = 5616,
 		.vts_def = 4102,
 		.vts_min = 4102,
 		.link_freq_index = 0,
@@ -652,14 +651,17 @@ static int ov64b40_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(ov64b40->regmap, OV64B40_REG_AGAIN, ctrl->val,
 				NULL);
 		break;
-	case V4L2_CID_VBLANK:
+	case V4L2_CID_VBLANK: {
+		u32 exposure_max = ov64b40->cur_mode->height + ctrl->val - 8;
+
+		__v4l2_ctrl_modify_range(ov64b40->exposure, OV64B40_EXPOSURE_MIN,
+					 exposure_max, 1,
+					 min_t(u32, ov64b40->exposure->val,
+					       exposure_max));
 		ret = cci_write(ov64b40->regmap, OV64B40_REG_VTS,
 				ctrl->val + ov64b40->cur_mode->height, NULL);
 		break;
-	case V4L2_CID_HBLANK:
-		ret = cci_write(ov64b40->regmap, OV64B40_REG_HTS, ctrl->val,
-				NULL);
-		break;
+	}
 	default:
 		ret = -EINVAL;
 	}
@@ -692,8 +694,12 @@ static int ov64b40_init_controls(struct ov64b40 *ov64b40)
 	if (ov64b40->link_freq)
 		ov64b40->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	/* pixel_rate = link_freq * 2 (DDR) * trios / 10 bits per pixel */
-	pixel_rate = div_u64((u64)OV64B40_LINK_FREQ * 2 * OV64B40_DATA_LANES, 10);
+	/* C-PHY encodes 16/7 bits per trio symbol vs 2 bits per lane per DDR cycle on D-PHY. */
+	if (ov64b40->cphy)
+		pixel_rate = div_u64((u64)OV64B40_LINK_FREQ * 16 * OV64B40_DATA_LANES,
+				     7 * 10);
+	else
+		pixel_rate = div_u64((u64)OV64B40_LINK_FREQ * 2 * OV64B40_DATA_LANES, 10);
 	ov64b40->pixel_rate =
 		v4l2_ctrl_new_std(handler, &ov64b40_ctrl_ops, V4L2_CID_PIXEL_RATE,
 				  0, pixel_rate, 1, pixel_rate);
@@ -867,13 +873,14 @@ static int ov64b40_check_hwcfg(struct ov64b40 *ov64b40)
 	struct v4l2_fwnode_endpoint ep = { .bus_type = 0 };
 	struct device *dev = ov64b40->dev;
 	struct fwnode_handle *fwnode;
+	unsigned int i;
 	int ret;
 
 	fwnode = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
 	if (!fwnode)
 		return dev_err_probe(dev, -ENXIO, "no endpoint\n");
 
-	ret = v4l2_fwnode_endpoint_parse(fwnode, &ep);
+	ret = v4l2_fwnode_endpoint_alloc_parse(fwnode, &ep);
 	fwnode_handle_put(fwnode);
 	if (ret)
 		return ret;
@@ -882,14 +889,37 @@ static int ov64b40_check_hwcfg(struct ov64b40 *ov64b40)
 	ov64b40->cphy = ep.bus_type == V4L2_MBUS_CSI2_CPHY;
 
 	if (ep.bus_type != V4L2_MBUS_CSI2_CPHY &&
-	    ep.bus_type != V4L2_MBUS_CSI2_DPHY)
-		return dev_err_probe(dev, -EINVAL, "not a CSI-2 bus\n");
+	    ep.bus_type != V4L2_MBUS_CSI2_DPHY) {
+		ret = dev_err_probe(dev, -EINVAL, "not a CSI-2 bus\n");
+		goto out_free;
+	}
 
-	if (ep.bus.mipi_csi2.num_data_lanes != OV64B40_DATA_LANES)
-		dev_warn(dev, "%u data lanes, the vendor describes %u\n",
-			 ep.bus.mipi_csi2.num_data_lanes, OV64B40_DATA_LANES);
+	if (ep.bus.mipi_csi2.num_data_lanes != OV64B40_DATA_LANES) {
+		ret = dev_err_probe(dev, -EINVAL,
+				    "expected %u data lanes/trios, got %u\n",
+				    OV64B40_DATA_LANES,
+				    ep.bus.mipi_csi2.num_data_lanes);
+		goto out_free;
+	}
 
-	return 0;
+	if (!ep.nr_of_link_frequencies) {
+		ret = dev_err_probe(dev, -EINVAL, "no link-frequencies declared\n");
+		goto out_free;
+	}
+
+	for (i = 0; i < ep.nr_of_link_frequencies; i++) {
+		if (ep.link_frequencies[i] == OV64B40_LINK_FREQ)
+			break;
+	}
+	if (i == ep.nr_of_link_frequencies) {
+		ret = dev_err_probe(dev, -EINVAL, "link frequency %u not supported\n",
+				    OV64B40_LINK_FREQ);
+		goto out_free;
+	}
+
+out_free:
+	v4l2_fwnode_endpoint_free(&ep);
+	return ret;
 }
 
 static int ov64b40_probe(struct i2c_client *client)

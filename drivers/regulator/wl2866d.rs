@@ -19,6 +19,7 @@
 use kernel::{
     device::Core,
     sync::{Arc, Mutex},
+    time::{delay::fsleep, Delta},
     i2c,
     io::Io,
     of,
@@ -139,6 +140,7 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
         let was_off = st.active_mask == 0;
         if was_off {
             st.en_gpio.set_value_cansleep(true);
+            fsleep(Delta::from_millis(1));
         }
 
         let before = match data.read(REG_ENABLE) {
@@ -151,36 +153,52 @@ impl<const IDX: usize> RegOps for Ldo<'_, IDX> {
             }
         };
         let ret = data.write(REG_ENABLE, before | mask);
-        if ret.is_ok() {
-            st.active_mask |= mask;
-        } else if was_off {
-            st.en_gpio.set_value_cansleep(false);
+        if ret.is_err() {
+            if was_off {
+                st.en_gpio.set_value_cansleep(false);
+            }
+            return ret;
         }
-        let after = data.read(REG_ENABLE).unwrap_or(0xff);
+        let after = data.read(REG_ENABLE)?;
+        dev_dbg!(data.client.as_ref(), "rail {} enable: {:#04x} -> {:#04x}, readback {:#04x}\n",
+                 IDX, before, before | mask, after);
 
-        dev_dbg!(data.client.as_ref(), "rail {} enable: {:#04x} -> {:#04x}, write {:?}, readback {:#04x}\n",
-                 IDX, before, before | mask, ret.is_ok(), after);
+        if (after & mask) == 0 {
+            if was_off {
+                st.en_gpio.set_value_cansleep(false);
+            }
+            dev_err!(data.client.as_ref(), "rail {} enable did not stick: wrote {:#04x}, read {:#04x}\n",
+                     IDX, before | mask, after);
+            return Err(EIO);
+        }
 
-        ret
+        st.active_mask |= mask;
+        Ok(())
     }
 
     fn disable(data: &Self) -> Result {
         let mask = 1u8 << IDX;
         let mut st = data.state.lock();
         let before = data.read(REG_ENABLE)?;
-        let ret = data.write(REG_ENABLE, before & !mask);
-        if ret.is_ok() {
-            st.active_mask &= !mask;
-            if st.active_mask == 0 {
-                st.en_gpio.set_value_cansleep(false);
-            }
+        data.write(REG_ENABLE, before & !mask)?;
+        let after = data.read(REG_ENABLE)?;
+
+        dev_dbg!(data.client.as_ref(), "rail {} disable: {:#04x} -> {:#04x}, readback {:#04x}\n",
+                 IDX, before, before & !mask, after);
+
+        if (after & mask) != 0 {
+            dev_err!(data.client.as_ref(), "rail {} disable did not stick: wrote {:#04x}, read {:#04x}\n",
+                     IDX, before & !mask, after);
+            return Err(EIO);
         }
-        let after = data.read(REG_ENABLE).unwrap_or(0xff);
 
-        dev_dbg!(data.client.as_ref(), "rail {} disable: {:#04x} -> {:#04x}, write {:?}, readback {:#04x}\n",
-                 IDX, before, before & !mask, ret.is_ok(), after);
+        st.active_mask &= !mask;
+        if st.active_mask == 0 {
+            fsleep(Delta::from_millis(1));
+            st.en_gpio.set_value_cansleep(false);
+        }
 
-        ret
+        Ok(())
     }
 
     fn is_enabled(data: &Self) -> Result<bool> {

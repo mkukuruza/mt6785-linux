@@ -91,6 +91,7 @@
  * but 7. comb47 without it: IMGO_ERR on every frame, SOF at 30 fps, nothing written.
  */
 #define CAMSV_STRIDE_BUS_16		(BIT(24) | (1 << 16))
+#define CAMSV_STRIDE_BUS_32		(BIT(24) | (3 << 16))
 #define CAMSV_IMGO_CON			0x003c	/* DMAO config: 0x80000080 */
 #define CAMSV_IMGO_CON2			0x0040	/* 0x00020002 */
 #define CAMSV_IMGO_CON3			0x0044	/* 0x00020002 */
@@ -398,9 +399,12 @@ static void camsv_program_next(struct mtk_camsv *camsv)
 	camsv->latch_pending = true;
 }
 
-static void camsv_hw_start(struct mtk_camsv *camsv, u32 fourcc, u32 w, u32 h)
+static void camsv_hw_start(struct mtk_camsv *camsv, u32 fourcc, u32 w, u32 h, bool two_px)
 {
 	void __iomem *sv = camsv->base;
+	u32 pak_px = two_px ? 0x10u : 0;
+	u32 bus_cfg = two_px ? CAMSV_STRIDE_BUS_32 : CAMSV_STRIDE_BUS_16;
+	u32 sen_px = two_px ? BIT(1) : 0;	/* DBL_DATA_BUS for 2 px/clk C-PHY stream */
 
 	/* TG: timestamps on, the window from (0, 0) to (w, h), no path options */
 	writel(CAMSV_SEN_MODE_TIME_STP_EN, sv + CAMSV_TG_SEN_MODE);
@@ -414,11 +418,12 @@ static void camsv_hw_start(struct mtk_camsv *camsv, u32 fourcc, u32 w, u32 h)
 	/*
 	 * TOP, as CAMSV_TOP_CTRL::_config does it: FMT_SEL, then per format the packer mode in
 	 * PAK[2:0] (FMT_SEL 0/1 -> PAK mode 0/1 for RAW8 / MediaTek packed RAW10) and pixel mode in
-	 * PAK[5:4] (0 = one pixel); then 0x3b0 bit 31 cleared, 0x3c4 all ones, 0x018 |= 0x61000000.
+	 * PAK[5:4] (0 = one pixel, 1 = two pixels); then 0x3b0 bit 31 cleared, 0x3c4 all ones,
+	 * 0x018 |= 0x61000000.
 	 */
 	writel(camsv_fmt_sel(fourcc), sv + CAMSV_FMT_SEL);
 	writel(CAMSV_CLK_EN_ALL, sv + CAMSV_CLK_EN);
-	writel((readl(sv + CAMSV_PAK) & ~0x37u) | camsv_pak_mode(fourcc), sv + CAMSV_PAK);
+	writel((readl(sv + CAMSV_PAK) & ~0x37u) | pak_px | camsv_pak_mode(fourcc), sv + CAMSV_PAK);
 	writel(readl(sv + 0x03b0) & ~BIT(31), sv + 0x03b0);
 	writel(0xffffffff, sv + CAMSV_DMA_ERR_CTL);
 	writel(readl(sv + 0x0018) | 0x61000000, sv + 0x0018);
@@ -428,7 +433,7 @@ static void camsv_hw_start(struct mtk_camsv *camsv, u32 fourcc, u32 w, u32 h)
 	writel(0, sv + CAMSV_IMGO_OFST);
 	writel(camsv_line_bytes(fourcc, w) - 1, sv + CAMSV_IMGO_XSIZE);
 	writel(h - 1, sv + CAMSV_IMGO_YSIZE);
-	writel(camsv_stride(fourcc, w) | CAMSV_STRIDE_BUS_16, sv + CAMSV_IMGO_STRIDE);
+	writel(camsv_stride(fourcc, w) | bus_cfg, sv + CAMSV_IMGO_STRIDE);
 	writel(0, sv + CAMSV_IMGO_CROP);
 	writel(0x80000080, sv + CAMSV_IMGO_CON);
 	writel(0x00020002, sv + CAMSV_IMGO_CON2);
@@ -436,7 +441,8 @@ static void camsv_hw_start(struct mtk_camsv *camsv, u32 fourcc, u32 w, u32 h)
 	/* enables in the vendor's order: TG and packer, the TG's CMOS input, then IMGO */
 	writel(CAMSV_MODULE_EN_DEFAULT | CAMSV_MODULE_EN_TG | CAMSV_MODULE_EN_PAK,
 	       sv + CAMSV_MODULE_EN);
-	writel(CAMSV_SEN_MODE_TIME_STP_EN | CAMSV_SEN_MODE_CMOS_EN, sv + CAMSV_TG_SEN_MODE);
+	writel(CAMSV_SEN_MODE_TIME_STP_EN | CAMSV_SEN_MODE_CMOS_EN | sen_px,
+	       sv + CAMSV_TG_SEN_MODE);
 	writel(CAMSV_MODULE_EN_DEFAULT | CAMSV_MODULE_EN_TG | CAMSV_MODULE_EN_PAK |
 	       CAMSV_MODULE_EN_IMGO, sv + CAMSV_MODULE_EN);
 
@@ -530,6 +536,7 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct mtk_camsv *camsv = vb2_get_drv_priv(q);
 	struct camsv_buf *b, *tmp;
+	bool two_px = false;
 	int ret;
 
 	ret = media_pipeline_start(&camsv->subdev.entity.pads[0], &camsv->pipeline);
@@ -587,11 +594,14 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 		} else {
 			struct v4l2_subdev *sd =
 				media_entity_to_v4l2_subdev(remote->entity);
+			struct v4l2_mbus_config mbus_cfg = {};
 
 			ret = v4l2_subdev_call(sd, video, s_stream, 1);
 			dev_info(camsv->dev, "s_stream upstream %s: %d\n", sd->name, ret);
 			if (ret)
 				goto err_clks;
+			if (!v4l2_subdev_call(sd, pad, get_mbus_config, remote->index, &mbus_cfg))
+				two_px = (mbus_cfg.type == V4L2_MBUS_CSI2_CPHY);
 		}
 	}
 
@@ -605,7 +615,7 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 	camsv->skip = 1;
 	camsv->unwritten = 0;
 	camsv_hw_start(camsv, camsv->cur_fmt.fmt.pix.pixelformat,
-		       camsv->cur_fmt.fmt.pix.width, camsv->cur_fmt.fmt.pix.height);
+		       camsv->cur_fmt.fmt.pix.width, camsv->cur_fmt.fmt.pix.height, two_px);
 
 	return 0;
 

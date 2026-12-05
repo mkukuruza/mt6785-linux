@@ -140,7 +140,7 @@ module_param(probe_sensors, bool, 0644);
 MODULE_PARM_DESC(probe_sensors,
 		 "if a stream sees no packet after 500 ms, start the other sensor on this receiver once");
 
-static int cam_mux = 1;	/* stock routes OV64B40 via cam mux 1 <- seninf mux 0 (SENINF1) */
+static int cam_mux = 2;	/* CAMSV1 (0x1a050000) receives only from cam mux 2 */
 module_param(cam_mux, int, 0644);
 MODULE_PARM_DESC(cam_mux, "camera mux (0..10) whose source is set to this receiver's seninf mux; read at every stream on");
 
@@ -1314,7 +1314,12 @@ static int mtk_seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		u32 c1 = readl(m + 0x04), c0;
 
 		if (cphy) {
-			writel((c1 & ~0x30fu) | (0x2u << 8) | 0x8u, m + 0x04);
+			/*
+			 * 390.86 MP/s > 312 MHz mux clock rules out 1 px/clk, while 4 px/clk
+			 * triggers CAMSV IMGO mismatches on 5780-byte RAW10 lines; 2 px/clk
+			 * (195.43 MHz < 312 MHz) pairs cleanly with CAMSV 32-bit bus (BusSize 3).
+			 */
+			writel((c1 & ~0x30fu) | (0x1u << 8) | 0x8u, m + 0x04);
 			if (seninf->fmt.width && seninf->fmt.height)
 				writel(seninf->fmt.width | (seninf->fmt.height << 16),
 				       inst + 0x0d20);
@@ -1542,10 +1547,24 @@ static const struct v4l2_subdev_video_ops mtk_seninf_video_ops = {
 	.s_stream = mtk_seninf_s_stream,
 };
 
+static int mtk_seninf_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
+				      struct v4l2_mbus_config *cfg)
+{
+	struct mtk_seninf *seninf = container_of(sd, struct mtk_seninf, sd);
+	bool cphy = false;
+	unsigned int lanes = 4;
+
+	mtk_seninf_upstream_bus(seninf, &cphy, &lanes);
+	cfg->type = cphy ? V4L2_MBUS_CSI2_CPHY : V4L2_MBUS_CSI2_DPHY;
+	cfg->bus.mipi_csi2.num_data_lanes = lanes;
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops mtk_seninf_pad_ops = {
 	.enum_mbus_code = mtk_seninf_enum_mbus_code,
 	.get_fmt = mtk_seninf_get_fmt,
 	.set_fmt = mtk_seninf_set_fmt,
+	.get_mbus_config = mtk_seninf_get_mbus_config,
 };
 
 static const struct v4l2_subdev_ops mtk_seninf_subdev_ops = {

@@ -80,14 +80,22 @@
 };
 
 /*
- * The data path this tree builds, in the loader's order:
- *   ovl0 -> ovl_2l0 -> rdma0 -> color0 -> ccorr0 -> aal0 -> gamma0 -> dsi0
- * with every colour block bypassed there. Three blocks of the vendor's chain are not
- * described here as consumers: POSTMASK0 because the loader configures it en:0
- * (pl_lk.txt line 313), rsz0 because it is a pass-through scaler with no mainline
- * mt6785 driver, and dither0 because the DRM master never matches it - a described but
- * never bound device keeps the power controller's sync_state pending and every domain
- * on, which blocked the modem's power cycle.
+ * The data path, as the SoC wires it and as the loader runs it (pl_lk.txt: "module gamma0,
+ * postmask, dither0, pwm0, dsi0 added to mutex 0", "connect mout dither0 to dsi0"):
+ *   ovl0 -> ovl_2l0 -> rdma0 -> color0 -> ccorr0 -> aal0 -> gamma0 -> postmask0 -> dither0 -> dsi0
+ * gamma0 -> postmask0 -> dither0 is fixed in silicon and described in mt6785.dtsi; the board
+ * only says where dither0 goes (DSI0). Read on the running phone on 13.12.2026:
+ * DISP_DITHER0_MOUT_EN = 1 (to DSI0) and DISP_DSI0_SEL_IN = 0 (from DITHER0).
+ *
+ * postmask0 and dither0 have to be in the graph: every pixel passes through both, so both
+ * clocks need an owner. From 17.11 to 13.12 this file left them out and the picture lived on
+ * clk_ignore_unused alone; without that flag their gates closed and the screen stopped with
+ * vblank timeouts (evidence/phased-2026-12-03, trial 2).
+ *
+ * Neither block has a platform driver of its own (mediatek-drm maps them itself), so the
+ * power controller's sync_state waits for them until fw_devlink.sync_state=timeout lets it
+ * run. rsz0 of the vendor's chain stays unused: the mmsys routes clear the loader's
+ * OVL -> RSZ muxes.
  *
  * The three blocks that read memory name their SMI larb (mediatek,larb): with
  * no IOMMU bound to it a larb is not kept resumed by anyone else, and after a
@@ -126,7 +134,15 @@
 &aal0 { status = "okay"; };
 &gamma0 { status = "okay"; };
 
-/* mt6785.dtsi already wires gamma0 straight into dsi0; the panel is what the board adds. */
+/* dither0 can feed DSI0 or DPI0; this board uses DSI0. */
+&dither0_out {
+	remote-endpoint = <&dsi0_in>;
+};
+
+&dsi0_in {
+	remote-endpoint = <&dither0_out>;
+};
+
 &dsi0_out {
 	remote-endpoint = <&panel_in>;
 };

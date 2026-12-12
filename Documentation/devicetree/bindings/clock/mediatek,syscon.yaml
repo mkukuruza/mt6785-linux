@@ -96,9 +96,6 @@ properties:
   '#clock-cells':
     const: 1
 
-  power-domains:
-    maxItems: 1
-
 required:
   - compatible
   - '#clock-cells'
@@ -107,7 +104,9 @@ if:
   properties:
     compatible:
       contains:
-        const: mediatek,mt8183-mfgcfg
+        enum:
+          - mediatek,mt6785-mfgcfg
+          - mediatek,mt8183-mfgcfg
 then:
   properties:
     power-domains: true

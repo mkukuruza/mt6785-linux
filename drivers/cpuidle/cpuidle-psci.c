@@ -347,12 +347,16 @@ static void psci_cpu_deinit_idle(int cpu)
 	psci_cpuidle_use_syscore = false;
 }
 
+static bool start_off;
+module_param(start_off, bool, 0444);
+MODULE_PARM_DESC(start_off, "Register DT idle states initially disabled for bring-up");
+
 static int psci_idle_init_cpu(struct device *dev, int cpu)
 {
 	struct cpuidle_driver *drv;
 	struct device_node *cpu_node;
 	const char *enable_method;
-	int ret = 0;
+	int ret = 0, i;
 
 	cpu_node = of_cpu_device_node_get(cpu);
 	if (!cpu_node)
@@ -408,6 +412,10 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
 		pr_err("CPU %d failed to PSCI idle\n", cpu);
 		return ret;
 	}
+
+	if (start_off)
+		for (i = 1; i < drv->state_count; i++)
+			drv->states[i].flags |= CPUIDLE_FLAG_OFF;
 
 	ret = cpuidle_register(drv, NULL);
 	if (ret)

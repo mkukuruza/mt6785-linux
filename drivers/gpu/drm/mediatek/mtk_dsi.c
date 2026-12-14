@@ -3,9 +3,11 @@
  * Copyright (c) 2015 MediaTek Inc.
  */
 
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/mutex.h>
@@ -52,14 +54,8 @@
 #define VM_VBP_STR_INT_FLAG		BIT(8)
 #define VM_VACT_STR_INT_FLAG		BIT(9)
 #define VM_VFP_STR_INT_FLAG		BIT(10)
-/*
- * The running video frame's own events, named as the vendor names them in
- * ddp_reg_dsi.h:102-120: FRAME_DONE (4), TE_TIMEOUT (7), VM_VBP_STR (8),
- * VM_VACT_STR (9) and VM_VFP_STR (10). Trial 18 finds exactly these five set
- * (0x790) while the engine is still sending the frame it was on when the DSI was
- * put into command mode.
- */
-#define MT6785_FRAME_DRAIN		(FRAME_DONE_INT_FLAG | TE_TIMEOUT_INT_FLAG | \
+/* Latched phase events can coexist with a completed video stop. */
+#define MT6785_FRAME_EVENTS		(FRAME_DONE_INT_FLAG | TE_TIMEOUT_INT_FLAG | \
 					 VM_VBP_STR_INT_FLAG | VM_VACT_STR_INT_FLAG | \
 					 VM_VFP_STR_INT_FLAG)
 #define BUFFER_UNDERRUN_INT_FLAG	BIT(12)
@@ -286,7 +282,8 @@ struct mtk_dsi {
 	int refcount;
 	bool enabled;
 	bool lanes_ready;
-	u32 irq_data;
+	int irq;
+	atomic_t irq_data;
 	unsigned int irq_count;
 	wait_queue_head_t irq_wait_queue;
 	/*
@@ -723,12 +720,12 @@ static void mtk_dsi_set_interrupt_enable(struct mtk_dsi *dsi)
 
 static void mtk_dsi_irq_data_set(struct mtk_dsi *dsi, u32 irq_bit)
 {
-	dsi->irq_data |= irq_bit;
+	atomic_or(irq_bit, &dsi->irq_data);
 }
 
 static void mtk_dsi_irq_data_clear(struct mtk_dsi *dsi, u32 irq_bit)
 {
-	dsi->irq_data &= ~irq_bit;
+	atomic_andnot(irq_bit, &dsi->irq_data);
 }
 
 /*
@@ -778,10 +775,19 @@ static void mtk_dsi_dump_state(struct mtk_dsi *dsi)
 			 readl(dsi->regs + dsi->driver_data->reg_cmdq_off + 4 * i));
 }
 
+/* MT6785 INTSTA is write-zero-to-clear. Preserve events that raced the read. */
+static void mtk_dsi_ack_events(struct mtk_dsi *dsi, u32 events)
+{
+	if (dsi->driver_data->poll_completion)
+		writel(DSI_INT_STATUS_MASK & ~events, dsi->regs + DSI_INTSTA);
+	else
+		mtk_dsi_mask(dsi, DSI_INTSTA, events, 0);
+}
+
 /* a completion bit, whether still in the register or already taken by mtk_dsi_irq() */
 static u32 mtk_dsi_done_bits(struct mtk_dsi *dsi, u32 irq_flag)
 {
-	return (readl(dsi->regs + DSI_INTSTA) | READ_ONCE(dsi->irq_data)) &
+	return (readl(dsi->regs + DSI_INTSTA) | atomic_read(&dsi->irq_data)) &
 	       irq_flag;
 }
 
@@ -816,8 +822,8 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
 		 * completion counts from either owner.
 		 */
 		if (!read_poll_timeout(mtk_dsi_done_bits, status, status, 10,
-				       1000000, false, dsi, irq_flag)) {
-			mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
+				       timeout * USEC_PER_MSEC, false, dsi, irq_flag)) {
+			mtk_dsi_ack_events(dsi, status);
 			mtk_dsi_irq_data_clear(dsi, status);
 			return 1;
 		}
@@ -832,7 +838,7 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
 
 	for (;;) {
 		if (wait_event_timeout(dsi->irq_wait_queue,
-				       dsi->irq_data & irq_flag,
+				       atomic_read(&dsi->irq_data) & irq_flag,
 				       msecs_to_jiffies(10)) > 0)
 			return 1;
 
@@ -851,7 +857,7 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
 		if (status & irq_flag) {
 			dev_warn_once(dsi->host.dev,
 				      "dsi completion 0x%08x seen in INTSTA without an interrupt (irq count %u, INTEN 0x%08x)\n",
-				      status & irq_flag, dsi->irq_count,
+				      status & irq_flag, READ_ONCE(dsi->irq_count),
 				      readl(dsi->regs + DSI_INTEN));
 			mtk_dsi_mask(dsi, DSI_INTSTA, status & irq_flag, 0);
 			return 1;
@@ -879,13 +885,16 @@ static irqreturn_t mtk_dsi_irq_thread(int irq, void *dev_id)
 	u32 flag = LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG | VM_DONE_INT_FLAG;
 	unsigned int i;
 
-	dsi->irq_count++;
+	WRITE_ONCE(dsi->irq_count, dsi->irq_count + 1);
 	/*
 	 * Read every event bit, not just the ones we wait on: with the vendor's
 	 * wider enable set an unhandled bit would keep a level-triggered line
 	 * asserted and the interrupt would storm. Wake on our own flags only.
 	 */
 	status = readl(dsi->regs + DSI_INTSTA) & DSI_INT_STATUS_MASK;
+	/* The VM write path owns this polled event. Its IRQ is not enabled. */
+	if (dsi->driver_data->poll_completion)
+		status &= ~VM_CMD_DONE_INT_FLAG;
 
 	if (status) {
 		/*
@@ -908,7 +917,7 @@ static irqreturn_t mtk_dsi_irq_thread(int irq, void *dev_id)
 					     "dsi engine still busy after rack, INTSTA 0x%08x\n",
 					     tmp);
 
-		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
+		mtk_dsi_ack_events(dsi, status);
 		mtk_dsi_irq_data_set(dsi, status & flag);
 		wake_up(&dsi->irq_wait_queue);
 	}
@@ -916,43 +925,72 @@ static irqreturn_t mtk_dsi_irq_thread(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/*
+ * A POCO trace goes from 0x80000790 to 0x798 before the IRQ clears
+ * INTSTA. The vendor kernel also acknowledges 0x7b8 after a video stop.
+ * Waiting for all five phase flags to disappear relies on an interrupt
+ * which can already be masked at shutdown. Give this transition one
+ * owner and require a new VM_DONE as well as an idle engine.
+ */
+static int mtk_dsi_mt6785_stop(struct mtk_dsi *dsi)
+{
+	const u32 faults = BUFFER_UNDERRUN_INT_FLAG | INP_UNFINISH_INT_FLAG;
+	const u32 events = VM_DONE_INT_FLAG | MT6785_FRAME_EVENTS | faults;
+	bool video;
+	u32 status;
+	int ret;
+
+	/* The threaded handler never takes dsi->lock. Drain it before clearing. */
+	disable_irq(dsi->irq);
+	video = readl(dsi->regs + DSI_MODE_CTRL) & MODE;
+	mtk_dsi_irq_data_clear(dsi, VM_DONE_INT_FLAG);
+	mtk_dsi_ack_events(dsi, events);
+	status = readl(dsi->regs + DSI_INTSTA);
+	if (video && (status & VM_DONE_INT_FLAG)) {
+		ret = -EIO;
+		goto fail;
+	}
+
+	mtk_dsi_stop(dsi);
+	mtk_dsi_set_cmd_mode(dsi);
+	/* Two frames at 60 Hz. Command mode has no video completion. */
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, status,
+				 !(status & DSI_BUSY) &&
+				 (!video || (status & VM_DONE_INT_FLAG)),
+				 100, 2 * 16700);
+	if (ret) {
+		ret = -ETIME;
+		goto fail;
+	}
+
+	if (status & faults)
+		dev_warn_ratelimited(dsi->host.dev,
+				     "video stopped with input errors: INTSTA 0x%08x\n",
+				     status);
+
+	mtk_dsi_ack_events(dsi, events);
+	enable_irq(dsi->irq);
+	return 0;
+
+fail:
+	dev_err(dsi->host.dev, "DSI stop failed (%d), video %d, INTSTA 0x%08x\n",
+		ret, video, status);
+	mtk_dsi_dump_state(dsi);
+	mtk_dsi_reset_engine(dsi);
+	enable_irq(dsi->irq);
+	return ret;
+}
+
 static s32 mtk_dsi_switch_to_cmd_mode(struct mtk_dsi *dsi, u8 irq_flag, u32 t)
 {
 	struct drm_device *drm = dsi->bridge.dev;
-	u32 status;
-	int ret;
+
+	if (dsi->driver_data->poll_completion)
+		return mtk_dsi_mt6785_stop(dsi);
 
 	mtk_dsi_irq_data_clear(dsi, irq_flag);
 	mtk_dsi_stop(dsi);
 	mtk_dsi_set_cmd_mode(dsi);
-
-	/*
-	 * Leaving video mode is not enough on MT6785, and neither is waiting for BUSY:
-	 * trial 18 varies only the pause after the mode write on the working hand
-	 * sequence - 20 ms and more read the panel, 10 ms and less loses every packet,
-	 * and in the losing case INTSTA reads 0x790, i.e. FRAME_DONE (4) |
-	 * TE_TIMEOUT (7) | VM_VBP_STR (8) | VM_VACT_STR (9) | VM_VFP_STR (10)
-	 * (ddp_reg_dsi.h:102-120) with BUSY *clear*. The engine is still sending the
-	 * frame it was on when MODE_CTRL went to 0 and drops commands written meanwhile,
-	 * so the wait is for that frame's events to drain - the end of the frame is
-	 * observable, nothing sleeps a fixed time. Two frames at 60 Hz is the bound.
-	 */
-	if (dsi->driver_data->poll_completion) {
-		ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, status,
-					 !(status & (MT6785_FRAME_DRAIN | DSI_BUSY)),
-					 100, 2 * 16700);
-		if (ret) {
-			drm_err(drm, "the video frame did not finish: INTSTA 0x%08x\n",
-				status);
-			mtk_dsi_dump_state(dsi);
-			mtk_dsi_reset_engine(dsi);
-			return -ETIME;
-		}
-
-		mtk_dsi_mask(dsi, DSI_INTSTA, MT6785_FRAME_DRAIN, 0);
-
-		return 0;
-	}
 
 	if (!mtk_dsi_wait_for_irq_done(dsi, irq_flag, t)) {
 		drm_err(drm, "failed to switch cmd mode\n");
@@ -1053,10 +1091,15 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	 * mtk_dsi_start() needs to be called in mtk_output_dsi_enable(),
 	 * after dsi is fully set.
 	 */
-	mtk_dsi_stop(dsi);
-
-	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
-	mtk_dsi_reset_engine(dsi);
+	if (dsi->driver_data->poll_completion) {
+		writel(0, dsi->regs + DSI_INTEN);
+		readl(dsi->regs + DSI_INTEN);
+	}
+	/* The stop path already resets the engine on failure. */
+	if (!mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500))
+		mtk_dsi_reset_engine(dsi);
+	else
+		dev_warn(dsi->host.dev, "powering down after DSI stop failure\n");
 	mtk_dsi_lane0_ulp_mode_enter(dsi);
 	mtk_dsi_clk_ulp_mode_enter(dsi);
 	/* set the lane number as 0 to pull down mipi */
@@ -1414,12 +1457,13 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 	 * the loader left it, so a leftover bit could be read as this command's
 	 * completion.
 	 */
-	mtk_dsi_mask(dsi, DSI_INTSTA, flag, 0);
+	mtk_dsi_ack_events(dsi, flag);
 	mtk_dsi_set_interrupt_enable(dsi);
 	mtk_dsi_cmdq(dsi, msg);
 	mtk_dsi_start(dsi);
 
-	if (!mtk_dsi_wait_for_irq_done(dsi, flag, 2000))
+	if (!mtk_dsi_wait_for_irq_done(dsi, flag,
+				       dsi->driver_data->poll_completion ? 1000 : 2000))
 		return -ETIME;
 	else
 		return 0;
@@ -1484,7 +1528,7 @@ static ssize_t mtk_dsi_vm_cmd_send(struct mtk_dsi *dsi,
 	}
 
 	writel(con, dsi->regs + dsi->driver_data->reg_vm_cmd_off);
-	mtk_dsi_mask(dsi, DSI_INTSTA, VM_CMD_DONE_INT_FLAG, 0);
+	mtk_dsi_ack_events(dsi, VM_CMD_DONE_INT_FLAG);
 	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, 0);
 	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, VM_CMD_START);
 
@@ -1494,7 +1538,7 @@ static ssize_t mtk_dsi_vm_cmd_send(struct mtk_dsi *dsi,
 				 100 * USEC_PER_MSEC);
 
 	mtk_dsi_mask(dsi, DSI_START, VM_CMD_START, 0);
-	mtk_dsi_mask(dsi, DSI_INTSTA, VM_CMD_DONE_INT_FLAG, 0);
+	mtk_dsi_ack_events(dsi, VM_CMD_DONE_INT_FLAG);
 
 	if (ret) {
 		dev_err(dsi->dev, "VM command 0x%02x not sent: %d\n", msg->type, ret);
@@ -1576,7 +1620,7 @@ static ssize_t mtk_dsi_read_lcm_reg(struct mtk_dsi *dsi,
 	 * a register that no longer carried the flag, so the RX data was never read.
 	 */
 	ret = wait_event_timeout(dsi->irq_wait_queue,
-				 dsi->irq_data & LPRX_RD_RDY_INT_FLAG,
+				 atomic_read(&dsi->irq_data) & LPRX_RD_RDY_INT_FLAG,
 				 msecs_to_jiffies(300));
 	mtk_dsi_irq_data_clear(dsi, LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG);
 	if (ret <= 0) {
@@ -1622,7 +1666,6 @@ static ssize_t mtk_dsi_host_transfer_locked(struct mipi_dsi_host *host,
 		return mtk_dsi_vm_cmd_send(dsi, msg);
 
 	if (dsi_mode & MODE) {
-		mtk_dsi_stop(dsi);
 		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
 		if (ret)
 			goto restore_dsi_mode;
@@ -1751,6 +1794,8 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	dsi->host.ops = &mtk_dsi_ops;
 	dsi->host.dev = dev;
 
+	dsi->irq = irq_num;
+	atomic_set(&dsi->irq_data, 0);
 	init_waitqueue_head(&dsi->irq_wait_queue);
 
 	ret = devm_mutex_init(dev, &dsi->lock);

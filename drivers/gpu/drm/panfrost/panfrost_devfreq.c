@@ -95,8 +95,33 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 static int panfrost_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 {
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+	unsigned long nominal, rate = clk_get_rate(pfdev->clock);
+	struct dev_pm_opp *opp;
+	long rounded;
 
-	*freq = clk_get_rate(pfdev->clock);
+	/*
+	 * devfreq_monitor_resume() uses this value to index the OPP table.
+	 * Return an exact table key only if its PLL rate matches the clock.
+	 * A failed voltage change can leave a different, slower clock than
+	 * the last successful request. Do not infer the key from that request.
+	 */
+	*freq = rate;
+	if (!rate)
+		return -EIO;
+
+	nominal = rate;
+	opp = dev_pm_opp_find_freq_ceil(dev, &nominal);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+
+	rounded = clk_round_rate(pfdev->clock, nominal);
+	if (rounded < 0)
+		return rounded;
+	if (rate != (unsigned long)rounded)
+		return -ERANGE;
+
+	*freq = nominal;
 	return 0;
 }
 

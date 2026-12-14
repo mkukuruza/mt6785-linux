@@ -831,9 +831,9 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
 	}
 
 	for (;;) {
-		if (wait_event_interruptible_timeout(dsi->irq_wait_queue,
-						     dsi->irq_data & irq_flag,
-						     msecs_to_jiffies(10)) > 0)
+		if (wait_event_timeout(dsi->irq_wait_queue,
+				       dsi->irq_data & irq_flag,
+				       msecs_to_jiffies(10)) > 0)
 			return 1;
 
 		/*
@@ -910,7 +910,7 @@ static irqreturn_t mtk_dsi_irq_thread(int irq, void *dev_id)
 
 		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
 		mtk_dsi_irq_data_set(dsi, status & flag);
-		wake_up_interruptible(&dsi->irq_wait_queue);
+		wake_up(&dsi->irq_wait_queue);
 	}
 
 	return IRQ_HANDLED;
@@ -1575,9 +1575,9 @@ static ssize_t mtk_dsi_read_lcm_reg(struct mtk_dsi *dsi,
 	 * W 0x084 = 1, R 0x00c, W 0x00c" - the handler's ack - and then 346 polls of
 	 * a register that no longer carried the flag, so the RX data was never read.
 	 */
-	ret = wait_event_interruptible_timeout(dsi->irq_wait_queue,
-					       dsi->irq_data & LPRX_RD_RDY_INT_FLAG,
-					       msecs_to_jiffies(300));
+	ret = wait_event_timeout(dsi->irq_wait_queue,
+				 dsi->irq_data & LPRX_RD_RDY_INT_FLAG,
+				 msecs_to_jiffies(300));
 	mtk_dsi_irq_data_clear(dsi, LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG);
 	if (ret <= 0) {
 		drm_err(drm, "no read-ready from the panel\n");
@@ -1650,7 +1650,7 @@ static ssize_t mtk_dsi_host_transfer_locked(struct mipi_dsi_host *host,
 		goto restore_dsi_mode;
 
 	if (!MTK_DSI_HOST_IS_READ(msg->type)) {
-		recv_cnt = 0;
+		recv_cnt = msg->tx_len;
 		goto restore_dsi_mode;
 	}
 

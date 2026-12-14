@@ -5,6 +5,7 @@
 
 #include <dt-bindings/clock/mediatek,mt6785-clk.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 
 #include "clk-gate.h"
 #include "clk-mtk.h"
@@ -35,8 +36,26 @@ static const struct of_device_id of_match_clk_mt6785_mfg[] = {
 };
 MODULE_DEVICE_TABLE(of, of_match_clk_mt6785_mfg);
 
+static int clk_mt6785_mfg_probe(struct platform_device *pdev)
+{
+	int ret;
+
+	/*
+	 * Preparing the GPU clock may resume this provider under the clock
+	 * prepare lock. Powering MFG in turn prepares the MFG_ASYNC clock
+	 * under the domain lock. Avoid that inversion while the GPU clock
+	 * is published. The common probe does the actual resume before
+	 * registration. Keep a usage reference until after simple_remove.
+	 */
+	ret = devm_pm_runtime_get_noresume(&pdev->dev);
+	if (ret)
+		return ret;
+
+	return mtk_clk_simple_probe(pdev);
+}
+
 static struct platform_driver clk_mt6785_mfg_drv = {
-	.probe = mtk_clk_simple_probe,
+	.probe = clk_mt6785_mfg_probe,
 	.remove = mtk_clk_simple_remove,
 	.driver = {
 		.name = "clk-mt6785-mfg",

@@ -7,6 +7,8 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/property.h>
+#include <linux/regulator/consumer.h>
 
 #include <drm/drm_print.h>
 
@@ -35,12 +37,18 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 	struct dev_pm_opp *opp;
 	int err;
 
+	if (pfdev->pfdevfreq.frozen)
+		return -EBUSY;
+
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
 		return PTR_ERR(opp);
-	dev_pm_opp_put(opp);
 
-	err = dev_pm_opp_set_rate(dev, *freq);
+	if (pfdev->pfdevfreq.sram)
+		err = panfrost_mt6785_set_opp(pfdev, opp, false);
+	else
+		err = dev_pm_opp_set_rate(dev, *freq);
+	dev_pm_opp_put(opp);
 	if (!err)
 		pfdev->pfdevfreq.current_frequency = *freq;
 
@@ -84,7 +92,15 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 	return 0;
 }
 
-static struct devfreq_dev_profile panfrost_devfreq_profile = {
+static int panfrost_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	*freq = clk_get_rate(pfdev->clock);
+	return 0;
+}
+
+static const struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
 	.polling_ms = 50, /* ~3 frames */
 	.target = panfrost_devfreq_target,
@@ -116,16 +132,77 @@ static int panfrost_read_speedbin(struct device *dev)
 	return devm_pm_opp_set_supported_hw(dev, &val, 1);
 }
 
-int panfrost_devfreq_init(struct panfrost_device *pfdev)
+/*
+ * MT6785 boards with explicit SRAM wiring use one voltage per OPP and
+ * derive the SRAM requirement from it. Establish a safe operating point
+ * after attaching the power domains but before enabling the GPU clock.
+ * Boards with an external regulator coupler keep the ordinary OPP path.
+ */
+int panfrost_devfreq_prepare(struct panfrost_device *pfdev)
+{
+	struct panfrost_devfreq *df = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->base.dev;
+	struct dev_pm_opp *opp;
+	unsigned long freq = 0;
+	int ret;
+
+	if (!(pfdev->comp->pm_features & BIT(GPU_PM_MT6785)) ||
+	    !device_property_present(dev, "sram-supply"))
+		return 0;
+
+	df->sram = devm_regulator_get_optional(dev, "sram");
+	if (IS_ERR(df->sram))
+		return dev_err_probe(dev, PTR_ERR(df->sram), "missing GPU SRAM supply\n");
+	df->mali = devm_regulator_get_optional(dev, "mali");
+	if (IS_ERR(df->mali))
+		return dev_err_probe(dev, PTR_ERR(df->mali), "missing GPU supply\n");
+
+	ret = panfrost_read_speedbin(dev);
+	if (ret)
+		return ret;
+
+	ret = devm_pm_opp_of_add_table(dev);
+	if (ret)
+		return ret;
+
+	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	ret = panfrost_mt6785_set_opp(pfdev, opp, true);
+	dev_pm_opp_put(opp);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set initial GPU voltages and clock\n");
+
+	df->opp_of_table_added = true;
+	df->current_frequency = freq;
+	return 0;
+}
+
+/* The system suspend path has blocked changes from devfreq. */
+int panfrost_devfreq_restore(struct panfrost_device *pfdev)
+{
+	unsigned long freq = pfdev->pfdevfreq.current_frequency;
+	struct device *dev = pfdev->base.dev;
+	struct dev_pm_opp *opp;
+	int ret;
+
+	opp = dev_pm_opp_find_freq_exact(dev, freq, true);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	ret = panfrost_mt6785_set_opp(pfdev, opp, false);
+	dev_pm_opp_put(opp);
+	return ret;
+}
+
+static int panfrost_devfreq_init_opp(struct panfrost_device *pfdev)
 {
 	int ret;
 	struct dev_pm_opp *opp;
 	unsigned long cur_freq;
 	struct device *dev = pfdev->base.dev;
-	struct devfreq *devfreq;
-	struct thermal_cooling_device *cooling;
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
-	unsigned long freq = ULONG_MAX;
 
 	if (pfdev->comp->num_supplies > 1) {
 		/*
@@ -159,17 +236,11 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	}
 	pfdevfreq->opp_of_table_added = true;
 
-	spin_lock_init(&pfdevfreq->lock);
-
-	panfrost_devfreq_reset(pfdevfreq);
-
 	cur_freq = clk_get_rate(pfdev->clock);
 
 	opp = devfreq_recommended_opp(dev, &cur_freq, 0);
 	if (IS_ERR(opp))
 		return PTR_ERR(opp);
-
-	panfrost_devfreq_profile.initial_freq = cur_freq;
 
 	/*
 	 * We could wait until panfrost_devfreq_target() to set this value, but
@@ -190,6 +261,33 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 		return ret;
 	}
 
+	return 0;
+}
+
+int panfrost_devfreq_init(struct panfrost_device *pfdev)
+{
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->base.dev;
+	struct thermal_cooling_device *cooling;
+	unsigned long freq = ULONG_MAX;
+	struct devfreq *devfreq;
+	struct dev_pm_opp *opp;
+	int ret;
+
+	if (!pfdevfreq->sram) {
+		ret = panfrost_devfreq_init_opp(pfdev);
+		if (ret || !pfdevfreq->opp_of_table_added)
+			return ret;
+	}
+
+	spin_lock_init(&pfdevfreq->lock);
+	panfrost_devfreq_reset(pfdevfreq);
+
+	pfdevfreq->profile = panfrost_devfreq_profile;
+	pfdevfreq->profile.initial_freq = pfdevfreq->current_frequency;
+	if (pfdevfreq->sram)
+		pfdevfreq->profile.get_cur_freq = panfrost_devfreq_get_cur_freq;
+
 	/* Find the fastest defined rate  */
 	opp = dev_pm_opp_find_freq_floor(dev, &freq);
 	if (IS_ERR(opp))
@@ -205,7 +303,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	pfdevfreq->gov_data.upthreshold = 45;
 	pfdevfreq->gov_data.downdifferential = 5;
 
-	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
+	devfreq = devm_devfreq_add_device(dev, &pfdevfreq->profile,
 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,
 					  &pfdevfreq->gov_data);
 	if (IS_ERR(devfreq)) {
@@ -230,6 +328,12 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev)
 	if (pfdevfreq->cooling) {
 		devfreq_cooling_unregister(pfdevfreq->cooling);
 		pfdevfreq->cooling = NULL;
+	}
+
+	/* Stop the voltage worker before releasing the clock and domains. */
+	if (pfdevfreq->sram && pfdevfreq->devfreq) {
+		devm_devfreq_remove_device(pfdev->base.dev, pfdevfreq->devfreq);
+		pfdevfreq->devfreq = NULL;
 	}
 }
 

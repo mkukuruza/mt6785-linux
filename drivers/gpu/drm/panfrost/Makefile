@@ -4,6 +4,7 @@ panfrost-y := \
 	panfrost_drv.o \
 	panfrost_device.o \
 	panfrost_devfreq.o \
+	panfrost_mt6785.o \
 	panfrost_gem.o \
 	panfrost_gem_shrinker.o \
 	panfrost_gpu.o \

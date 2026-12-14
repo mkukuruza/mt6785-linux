@@ -9,12 +9,22 @@
 #include <linux/ktime.h>
 
 struct devfreq;
+struct dev_pm_opp;
+struct regulator;
 struct thermal_cooling_device;
 
 struct panfrost_device;
 
 struct panfrost_devfreq {
 	struct devfreq *devfreq;
+	struct devfreq_dev_profile profile;
+	/* MT6785 power domains own the enable votes. */
+	struct regulator *mali;
+	struct regulator *sram;
+	/* Last requests accepted by the regulator core, not measured voltages. */
+	int mali_request;
+	int sram_request;
+	bool frozen;
 	struct thermal_cooling_device *cooling;
 	struct devfreq_simple_ondemand_data gov_data;
 	bool opp_of_table_added;
@@ -33,6 +43,10 @@ struct panfrost_devfreq {
 	spinlock_t lock;
 };
 
+int panfrost_mt6785_set_opp(struct panfrost_device *pfdev, struct dev_pm_opp *opp,
+			    bool handoff);
+int panfrost_devfreq_prepare(struct panfrost_device *pfdev);
+int panfrost_devfreq_restore(struct panfrost_device *pfdev);
 int panfrost_devfreq_init(struct panfrost_device *pfdev);
 void panfrost_devfreq_fini(struct panfrost_device *pfdev);
 

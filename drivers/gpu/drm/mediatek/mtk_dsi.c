@@ -279,9 +279,11 @@ struct mtk_dsi {
 	unsigned int lanes;
 	struct videomode vm;
 	struct mtk_phy_timing phy_timing;
-	int refcount;
 	bool enabled;
 	bool lanes_ready;
+	/* Protected by lock. The bridge and DDP each hold at most one vote. */
+	bool bridge_powered;
+	bool ddp_powered;
 	int irq;
 	atomic_t irq_data;
 	unsigned int irq_count;
@@ -1015,14 +1017,19 @@ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
 	}
 }
 
-static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+static int mtk_dsi_poweron(struct mtk_dsi *dsi, bool *powered)
 {
 	struct device *dev = dsi->host.dev;
 	int ret;
 	u32 bit_per_pixel;
 
-	if (++dsi->refcount != 1)
+	if (dsi->bridge_powered || dsi->ddp_powered) {
+		*powered = true;
 		return 0;
+	}
+
+	if (!dsi->lanes)
+		return -EINVAL;
 
 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (ret < 0) {
@@ -1037,10 +1044,12 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
 		dev_err(dev, "Failed to set data rate: %d\n", ret);
-		goto err_refcount;
+		return ret;
 	}
 
-	phy_power_on(dsi->phy);
+	ret = phy_power_on(dsi->phy);
+	if (ret)
+		return ret;
 
 	ret = clk_prepare_enable(dsi->engine_clk);
 	if (ret < 0) {
@@ -1065,32 +1074,26 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	mtk_dsi_ps_control(dsi, true);
 	mtk_dsi_config_vdo_timing(dsi);
 	mtk_dsi_set_interrupt_enable(dsi);
+	*powered = true;
 
 	return 0;
 err_disable_engine_clk:
 	clk_disable_unprepare(dsi->engine_clk);
 err_phy_power_off:
 	phy_power_off(dsi->phy);
-err_refcount:
-	dsi->refcount--;
 	return ret;
 }
 
-static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+static void mtk_dsi_poweroff(struct mtk_dsi *dsi, bool *powered)
 {
-	if (WARN_ON(dsi->refcount == 0))
+	if (!*powered)
 		return;
 
-	if (--dsi->refcount != 0)
+	*powered = false;
+	if (dsi->bridge_powered || dsi->ddp_powered)
 		return;
 
-	/*
-	 * mtk_dsi_stop() and mtk_dsi_start() is asymmetric, since
-	 * mtk_dsi_stop() should be called after mtk_crtc_atomic_disable(),
-	 * which needs irq for vblank, and mtk_dsi_stop() will disable irq.
-	 * mtk_dsi_start() needs to be called in mtk_output_dsi_enable(),
-	 * after dsi is fully set.
-	 */
+	/* Stop after the CRTC has finished using its vblank interrupt. */
 	if (dsi->driver_data->poll_completion) {
 		writel(0, dsi->regs + DSI_INTEN);
 		readl(dsi->regs + DSI_INTEN);
@@ -1170,7 +1173,7 @@ static void mtk_dsi_bridge_atomic_enable(struct drm_bridge *bridge,
 
 	guard(mutex)(&dsi->lock);
 
-	if (dsi->refcount == 0)
+	if (!dsi->bridge_powered)
 		return;
 
 	mtk_output_dsi_enable(dsi);
@@ -1185,9 +1188,11 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 
 	guard(mutex)(&dsi->lock);
 
-	ret = mtk_dsi_poweron(dsi);
-	if (ret < 0)
-		drm_err(drm, "failed to power on dsi\n");
+	ret = mtk_dsi_poweron(dsi, &dsi->bridge_powered);
+	if (ret < 0) {
+		drm_err(drm, "failed to power on dsi: %d\n", ret);
+		return;
+	}
 
 	mtk_dsi_lane_ready(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
@@ -1199,7 +1204,7 @@ static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
 
 	guard(mutex)(&dsi->lock);
-	mtk_dsi_poweroff(dsi);
+	mtk_dsi_poweroff(dsi, &dsi->bridge_powered);
 }
 
 static enum drm_mode_status
@@ -1238,7 +1243,8 @@ void mtk_dsi_ddp_start(struct device *dev)
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 
 	guard(mutex)(&dsi->lock);
-	mtk_dsi_poweron(dsi);
+	if (mtk_dsi_poweron(dsi, &dsi->ddp_powered))
+		dev_err(dev, "failed to power on DSI pipeline\n");
 }
 
 void mtk_dsi_ddp_stop(struct device *dev)
@@ -1246,7 +1252,7 @@ void mtk_dsi_ddp_stop(struct device *dev)
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);
 
 	guard(mutex)(&dsi->lock);
-	mtk_dsi_poweroff(dsi);
+	mtk_dsi_poweroff(dsi, &dsi->ddp_powered);
 }
 
 static int mtk_dsi_encoder_init(struct drm_device *drm, struct mtk_dsi *dsi)
@@ -1364,7 +1370,7 @@ static int mtk_dsi_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
-static void mtk_dsi_wait_for_idle(struct mtk_dsi *dsi)
+static int mtk_dsi_wait_for_idle(struct mtk_dsi *dsi)
 {
 	int ret;
 	u32 val;
@@ -1378,6 +1384,7 @@ static void mtk_dsi_wait_for_idle(struct mtk_dsi *dsi)
 		mtk_dsi_enable(dsi);
 		mtk_dsi_reset_engine(dsi);
 	}
+	return ret;
 }
 
 static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
@@ -1443,11 +1450,23 @@ static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
 	}
 }
 
+static void mtk_dsi_clear_pending(struct mtk_dsi *dsi, u32 flags)
+{
+	/* Do not let a previous threaded ACK publish a stale completion. */
+	if (dsi->driver_data->poll_completion)
+		disable_irq(dsi->irq);
+	mtk_dsi_irq_data_clear(dsi, flags);
+	mtk_dsi_ack_events(dsi, flags);
+	if (dsi->driver_data->poll_completion)
+		enable_irq(dsi->irq);
+}
+
 static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 				     const struct mipi_dsi_msg *msg, u8 flag)
 {
-	mtk_dsi_wait_for_idle(dsi);
-	mtk_dsi_irq_data_clear(dsi, flag);
+	if (mtk_dsi_wait_for_idle(dsi) && dsi->driver_data->poll_completion)
+		return -ETIME;
+
 	/*
 	 * Start from a clean status word and a known enable mask, the way the
 	 * vendor does before every command (ddp_dsi.c, check_rdrdy_cmddone_irq():
@@ -1457,7 +1476,7 @@ static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
 	 * the loader left it, so a leftover bit could be read as this command's
 	 * completion.
 	 */
-	mtk_dsi_ack_events(dsi, flag);
+	mtk_dsi_clear_pending(dsi, flag);
 	mtk_dsi_set_interrupt_enable(dsi);
 	mtk_dsi_cmdq(dsi, msg);
 	mtk_dsi_start(dsi);
@@ -1571,14 +1590,12 @@ static ssize_t mtk_dsi_read_lcm_reg(struct mtk_dsi *dsi,
 	struct drm_device *drm = dsi->bridge.dev;
 	u32 reg_cmdq_off = dsi->driver_data->reg_cmdq_off;
 	u32 size = min_t(u32, msg->rx_len, 10);
-	u8 read_data[16], cmd = *((u8 *)msg->tx_buf);
+	const u8 *cmd = msg->tx_buf;
+	u8 read_data[16];
 	void *src_addr;
 	ssize_t recv_cnt;
 	u32 status;
 	int ret, i;
-
-	if (!msg->rx_buf)
-		return -EINVAL;
 
 	/* nothing may be queued while the engine still works */
 	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, status,
@@ -1588,7 +1605,8 @@ static ssize_t mtk_dsi_read_lcm_reg(struct mtk_dsi *dsi,
 		return -ETIME;
 	}
 
-	mtk_dsi_irq_data_clear(dsi, LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG);
+	mtk_dsi_clear_pending(dsi, LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG);
+	mtk_dsi_set_interrupt_enable(dsi);
 
 	/* 1. the maximum return size: its own packet, its own start */
 	writel((0x37 << 8) | (size << 16), dsi->regs + reg_cmdq_off);
@@ -1605,8 +1623,8 @@ static ssize_t mtk_dsi_read_lcm_reg(struct mtk_dsi *dsi,
 	}
 
 	/* 2. the read itself: BTA, low power, one entry, one start */
-	mtk_dsi_irq_data_clear(dsi, LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG);
-	writel((msg->type << 8) | (cmd << 16) | BTA, dsi->regs + reg_cmdq_off);
+	mtk_dsi_clear_pending(dsi, LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG);
+	writel((msg->type << 8) | (*cmd << 16) | BTA, dsi->regs + reg_cmdq_off);
 	mtk_dsi_mask(dsi, DSI_CMDQ_SIZE, CMDQ_SIZE, 1);
 	mtk_dsi_start(dsi);
 
@@ -1649,6 +1667,19 @@ static ssize_t mtk_dsi_read_lcm_reg(struct mtk_dsi *dsi,
 	return recv_cnt;
 }
 
+/* The MT6785 BTA sequence encodes one address byte on virtual channel 0. */
+static int mtk_dsi_mt6785_check_read(const struct mipi_dsi_msg *msg)
+{
+	if (msg->channel ||
+	    (msg->type != MIPI_DSI_DCS_READ && msg->type != MIPI_DSI_GENERIC_READ_REQUEST_1_PARAM))
+		return -EOPNOTSUPP;
+	if (msg->tx_len != 1 || !msg->tx_buf || !msg->rx_buf || !msg->rx_len)
+		return -EINVAL;
+	if (msg->rx_len > 10)
+		return -EMSGSIZE;
+	return 0;
+}
+
 static ssize_t mtk_dsi_host_transfer_locked(struct mipi_dsi_host *host,
 					    const struct mipi_dsi_msg *msg)
 {
@@ -1660,6 +1691,16 @@ static ssize_t mtk_dsi_host_transfer_locked(struct mipi_dsi_host *host,
 	u8 irq_flag = CMD_DONE_INT_FLAG;
 	u32 dsi_mode;
 	int ret, i;
+
+	if (dsi->driver_data->poll_completion) {
+		if (!dsi->bridge_powered && !dsi->ddp_powered)
+			return -EHOSTDOWN;
+		if (MTK_DSI_HOST_IS_READ(msg->type)) {
+			ret = mtk_dsi_mt6785_check_read(msg);
+			if (ret)
+				return ret;
+		}
+	}
 
 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
 	if ((dsi_mode & MODE) && mtk_dsi_vm_cmd_can_send(dsi, msg))
@@ -1804,23 +1845,16 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, dsi);
 
-	ret = mipi_dsi_host_register(&dsi->host);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Failed to register DSI host\n");
-
 	/*
 	 * Mask and clear any interrupts left enabled by the bootloader before
 	 * taking the line, with DSI engine/digital clocks temporarily enabled.
 	 */
 	ret = clk_prepare_enable(dsi->engine_clk);
-	if (ret < 0) {
-		mipi_dsi_host_unregister(&dsi->host);
+	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to enable DSI engine clk\n");
-	}
 	ret = clk_prepare_enable(dsi->digital_clk);
 	if (ret < 0) {
 		clk_disable_unprepare(dsi->engine_clk);
-		mipi_dsi_host_unregister(&dsi->host);
 		return dev_err_probe(dev, ret, "Failed to enable DSI digital clk\n");
 	}
 	writel(0, dsi->regs + DSI_INTEN);
@@ -1831,14 +1865,16 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	ret = devm_request_threaded_irq(&pdev->dev, irq_num, NULL,
 					mtk_dsi_irq_thread,
 					IRQF_ONESHOT, dev_name(&pdev->dev), dsi);
-	if (ret) {
-		mipi_dsi_host_unregister(&dsi->host);
+	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to request DSI irq\n");
-	}
-
 
 	dsi->bridge.of_node = dev->of_node;
 	dsi->bridge.type = DRM_MODE_CONNECTOR_DSI;
+
+	/* Adding the host can synchronously attach a panel and bind DRM. */
+	ret = mipi_dsi_host_register(&dsi->host);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Failed to register DSI host\n");
 
 	return 0;
 }

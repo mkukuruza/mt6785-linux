@@ -204,7 +204,15 @@ allOf:
         - sram-supply
         - power-domains
         - power-domain-names
-    else:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - mediatek,mt6785-mali
+                - mediatek,mt8183-mali
+    then:
       properties:
         sram-supply: false
   - if:
@@ -223,6 +231,8 @@ allOf:
             - const: core1
             - const: core2
             - const: core3
+      dependencies:
+        sram-supply: [mali-supply, operating-points-v2]
       required:
         - power-domains
         - power-domain-names

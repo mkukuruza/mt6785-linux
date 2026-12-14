@@ -284,6 +284,7 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
 static const struct mtk_mmsys_driver_data mt6785_mmsys_driver_data = {
 	.main_path = mt6785_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt6785_mtk_ddp_main),
+	.stop_dsi_first = true,
 	.mmsys_dev_num = 1,
 };
 

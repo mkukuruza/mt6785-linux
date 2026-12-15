@@ -64,6 +64,10 @@
  * of it gave a constant 9.153 V.
  */
 &{/soc/pwrap@1000d000/pmic/gauge} {
+	status = "okay";
+	monitored-battery = <&battery>;
+	power-supplies = <&{/soc/i2c@11016000/pmic@34/charger}>;
+	mediatek,r-fg-value = <5>;
 	io-channels = <&{/soc/i2c@11016000/pmic@34/adc} 4>, <&pmic_adc 1>;
 	io-channel-names = "vbat", "ntc";
 };

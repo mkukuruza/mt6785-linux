@@ -66,12 +66,7 @@
  * the phone confirms it - the vendor's own mclk driver picks it at runtime, and for an
  * identification read any of them serves.
  *
- * The endpoints carry the lane count and the link frequency the drivers expect (IMX355 4-lane
- * at 24 MHz: 24 MHz * 60 / (2 * 2) = 360 MHz, imx355.c:131-152; OV13B10:
- * OV13B10_LINK_FREQ_560MHZ, ov13b10.c:573), but nothing consumes them yet: there is no SENINF
- * receiver driver in this tree, and upstream boards do describe the sensor endpoint in that
- * state - the sensor binds and its controls work, only the stream has no sink. When SENINF
- * lands, its port connects to these endpoints unchanged.
+ * The board selects the sensors connected to the three SENINF sink pads.
  */
 /*
  * The main rear sensor, OV64B40-Semco (cam0): i2c2 at 7-bit 0x10 (vendor table 0x20 eight-bit), reset
@@ -194,11 +189,18 @@
 	};
 };
 
-/*
- * The CSI-2 receiver for the sensors above. It is brought up so that its counters can be read
- * while the capture engine (CAMSV) does not exist yet: the packet counter moving is the proof
- * that a sensor is really streaming on its lanes.
- */
+&seninf1_in_a {
+	remote-endpoint = <&imx355_out>;
+};
+
+&seninf1_in_b {
+	remote-endpoint = <&ov13b10_out>;
+};
+
+&seninf1_in_c {
+	remote-endpoint = <&ov64b40_out>;
+};
+
 /*
  * Both sensors reach this receiver through the board's MIPI switch, whose select line is GPIO21
  * (stock DT: camera1_mipisel_off/on at gpio21, the pinctrl states the vendor's kd_camera_hw1

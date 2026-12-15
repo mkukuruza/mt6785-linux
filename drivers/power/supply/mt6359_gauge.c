@@ -35,6 +35,7 @@
 #include <linux/delay.h>
 #include <linux/iio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/debugfs.h>
 #include <linux/of.h>
@@ -73,29 +74,20 @@
 
 #define MT6359_FGADC_CUR_CON0	0xd8a
 
-/*
- * The read handshake. The gauge's registers are not free-running: the vendor's
- * sequence (mt6359_gauge.c:505-540) is
- *
- *   set FG_SW_READ_PRE (bit 0 of FGADC_CON1; upmu_hw.h:8451-8454)
- *   poll the same bit - it doubles as PMIC_FG_LATCHDATA_ST (:8499-8501) - until set
- *   read the value
- *   pulse FG_SW_CLEAR (bit 3; :8463-8466), drop READ_PRE, poll the status clear,
- *   release SW_CLEAR
- *
- * Without it every read returns the snapshot from the driver's first access, which is
- * exactly what the trial saw: current_now fixed at -147315 uA at idle, under load and
- * after.
- */
-#define MT6359_FGADC_CON1	0xd0a
+/* MT6785 upmu_hw.h: FG_SW_READ_PRE, FG_SW_CLEAR and FG_LATCHDATA_ST. */
+#define MT6359_FGADC_CON1		0xd0a
 #define MT6359_FGADC_CON1_READ_PRE	BIT(0)
-#define MT6359_FGADC_CON1_ST		BIT(0)
 #define MT6359_FGADC_CON1_SW_CLEAR	BIT(3)
+#define MT6359_FGADC_CON1_ST		BIT(15)
+#define MT6359_FGADC_COMMAND		(MT6359_FGADC_CON1_READ_PRE | MT6359_FGADC_CON1_SW_CLEAR)
+#define MT6359_POLL_US			20
+#define MT6359_TIMEOUT_US		20000
 
 /* How often the counter is sampled for current_now; the display is not faster. */
 #define MT6359_FG_SAMPLE_MS	1000
 
 struct mt6359_gauge {
+	struct mutex lock;		/* One latch shared by every property and debugfs. */
 	struct device *dev;
 	struct regmap *regmap;
 	struct power_supply *psy;
@@ -120,62 +112,70 @@ struct mt6359_gauge {
 
 static void mt6359_gauge_maybe_reanchor(struct mt6359_gauge *g);
 
+/* Do not leave either command asserted after an I/O failure or timeout. */
+static int mt6359_gauge_release(struct mt6359_gauge *g)
+{
+	unsigned int status;
+	int ret, drop;
+
+	lockdep_assert_held(&g->lock);
+	ret = regmap_update_bits(g->regmap, MT6359_FGADC_CON1,
+				 MT6359_FGADC_COMMAND, MT6359_FGADC_CON1_SW_CLEAR);
+	if (!ret)
+		ret = regmap_read_poll_timeout(g->regmap, MT6359_FGADC_CON1,
+					       status, !(status & MT6359_FGADC_CON1_ST),
+					       MT6359_POLL_US, MT6359_TIMEOUT_US);
+	drop = regmap_update_bits(g->regmap, MT6359_FGADC_CON1,
+				  MT6359_FGADC_COMMAND, 0);
+	return ret ?: drop;
+}
+
 /*
- * Read one gauge register through the vendor's handshake. Defined before its callers
- * on purpose: the first attempt at this placed it after them and did not compile.
+ * Read the entire group while the same snapshot is held. As in the
+ * MT6785 vendor driver and masterxq's MT6359 implementation, bit 15
+ * acknowledges the command. Treat a failed release as a failed sample.
+ * Callers use private scratch values until the return value is zero.
  */
+static int mt6359_gauge_snapshot(struct mt6359_gauge *g, const unsigned int *regs,
+				 unsigned int *values, size_t count)
+{
+	unsigned int status;
+	int ret, release;
+	size_t i;
+
+	guard(mutex)(&g->lock);
+	ret = regmap_read(g->regmap, MT6359_FGADC_CON1, &status);
+	if (ret)
+		return ret;
+	/* An earlier transaction or the bootloader may have left stale data. */
+	if (status & (MT6359_FGADC_COMMAND | MT6359_FGADC_CON1_ST)) {
+		ret = mt6359_gauge_release(g);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_update_bits(g->regmap, MT6359_FGADC_CON1,
+				 MT6359_FGADC_COMMAND, MT6359_FGADC_CON1_READ_PRE);
+	if (!ret)
+		ret = regmap_read_poll_timeout(g->regmap, MT6359_FGADC_CON1,
+					       status, status & MT6359_FGADC_CON1_ST,
+					       MT6359_POLL_US, MT6359_TIMEOUT_US);
+	for (i = 0; !ret && i < count; i++)
+		ret = regmap_read(g->regmap, regs[i], &values[i]);
+	release = mt6359_gauge_release(g);
+	return ret ?: release;
+}
+
 static int mt6359_gauge_read_reg(struct mt6359_gauge *g, unsigned int reg,
 				 long long *out)
 {
-	unsigned int v, retries;
+	unsigned int value;
 	int ret;
 
-	ret = regmap_update_bits(g->regmap, MT6359_FGADC_CON1,
-				 MT6359_FGADC_CON1_READ_PRE,
-				 MT6359_FGADC_CON1_READ_PRE);
-	if (ret)
-		return ret;
-
-	for (retries = 0; retries < 100; retries++) {
-		ret = regmap_read(g->regmap, MT6359_FGADC_CON1, &v);
-		if (ret)
-			return ret;
-		if (v & MT6359_FGADC_CON1_ST)
-			break;
-		usleep_range(1000, 2000);
-	}
-	/*
-	 * No ready flag means the value in the register belongs to whatever update was
-	 * in flight - the vendor polls for exactly this before reading
-	 * (mt6359_gauge.c:216-220, and again after the release at :529-540). A read that
-	 * never became ready is not reported at all: conn28 saw a current with the wrong
-	 * sign at idle, which is what a torn update looks like.
-	 */
-	if (!(v & MT6359_FGADC_CON1_ST))
-		return -EAGAIN;
-
-	ret = regmap_read(g->regmap, reg, &v);
-	if (ret)
-		return ret;
-	*out = v;
-
-	/* Release, in the vendor's order. */
-	regmap_update_bits(g->regmap, MT6359_FGADC_CON1,
-			   MT6359_FGADC_CON1_SW_CLEAR,
-			   MT6359_FGADC_CON1_SW_CLEAR);
-	regmap_update_bits(g->regmap, MT6359_FGADC_CON1,
-			   MT6359_FGADC_CON1_READ_PRE, 0);
-	for (retries = 0; retries < 100; retries++) {
-		ret = regmap_read(g->regmap, MT6359_FGADC_CON1, &v);
-		if (ret)
-			break;
-		if (!(v & MT6359_FGADC_CON1_ST))
-			break;
-		usleep_range(1000, 2000);
-	}
-	regmap_update_bits(g->regmap, MT6359_FGADC_CON1,
-			   MT6359_FGADC_CON1_SW_CLEAR, 0);
-	return 0;
+	ret = mt6359_gauge_snapshot(g, &reg, &value, 1);
+	if (!ret)
+		*out = value;
+	return ret;
 }
 
 /*
@@ -252,23 +252,23 @@ static int mt6359_gauge_chosen_ocv_uV(struct device *dev, long long *ocv_uv)
 	return -ENODATA;
 }
 
+static s32 mt6359_gauge_car(const unsigned int *values)
+{
+	return (s32)((values[1] & 0xffff) << 16 | (values[0] & 0xffff));
+}
+
 static int mt6359_gauge_read_car(struct mt6359_gauge *g, long long *car)
 {
-	unsigned int hi;
-	long long lo_ll;
+	static const unsigned int regs[] = {
+		MT6359_FGADC_CAR_CON0, MT6359_FGADC_CAR_CON1,
+	};
+	unsigned int values[ARRAY_SIZE(regs)];
 	int ret;
 
-	/* Low half through the handshake; the high half cannot change under it. */
-	ret = mt6359_gauge_read_reg(g, MT6359_FGADC_CAR_CON0, &lo_ll);
-	if (ret)
-		return ret;
-	ret = regmap_read(g->regmap, MT6359_FGADC_CAR_CON1, &hi);
-	if (ret)
-		return ret;
-
-	/* The counter is a signed 32-bit value split over two halves. */
-	*car = (long long)(s32)(((hi & 0xffff) << 16) | (lo_ll & 0xffff));
-	return 0;
+	ret = mt6359_gauge_snapshot(g, regs, values, ARRAY_SIZE(regs));
+	if (!ret)
+		*car = mt6359_gauge_car(values);
+	return ret;
 }
 
 static void mt6359_gauge_sample(struct work_struct *work)
@@ -384,34 +384,24 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = g->charge_full_uah;
 		return 0;
-	case POWER_SUPPLY_PROP_CURRENT_AVG:
-		/*
-		 * Exactly the vendor's decode (mt6359_gauge_calc.h, mt6359_gauge.c:316-378):
-		 * CON1 holds the high 12 bits and the valid flag in bit 15, CON0 the low 16,
-		 * the sign is bit 27, and the unit is 305.176 uA per count - half the
-		 * instantaneous current's LSB, which is why the previous version printed
-		 * numbers near -1e9. When the accumulator has no valid sample the vendor
-		 * falls back to the instantaneous current, and so does this.
-		 */
-		{
-			long long con0 = 0, con1 = 0;
+	case POWER_SUPPLY_PROP_CURRENT_AVG: {
+		static const unsigned int regs[] = {
+			MT6359_FGADC_IAVG_CON0, MT6359_FGADC_IAVG_CON1,
+			MT6359_FGADC_CUR_CON0,
+		};
+		unsigned int raw[ARRAY_SIZE(regs)];
 
-			if (mt6359_gauge_read_reg(g, MT6359_FGADC_IAVG_CON0, &con0) ||
-			    mt6359_gauge_read_reg(g, MT6359_FGADC_IAVG_CON1, &con1))
-				return -EIO;
-			if (!mt6359_iavg_valid(con1)) {
-				if (mt6359_gauge_read_reg(g, MT6359_FGADC_CUR_CON0, &con1))
-					return -EIO;
-				val->intval = mt6359_current_to_ua((long long)(s16)con1,
-								   g->r_fg_value,
-								   g->car_tune_value);
-			} else {
-				val->intval = mt6359_iavg_to_ua(con0, con1,
-								g->car_tune_value,
-								g->r_fg_value);
-			}
-		}
+		ret = mt6359_gauge_snapshot(g, regs, raw, ARRAY_SIZE(regs));
+		if (ret)
+			return ret;
+		if (mt6359_iavg_valid(raw[1]))
+			val->intval = mt6359_iavg_to_ua(raw[0], raw[1], g->car_tune_value,
+						       g->r_fg_value);
+		else
+			val->intval = mt6359_current_to_ua((s16)raw[2], g->r_fg_value,
+							  g->car_tune_value);
 		return 0;
+	}
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		/*
 		 * From the gauge's own current register rather than from the counter's
@@ -611,6 +601,9 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 	g = devm_kzalloc(&pdev->dev, sizeof(*g), GFP_KERNEL);
 	if (!g)
 		return -ENOMEM;
+	ret = devm_mutex_init(&pdev->dev, &g->lock);
+	if (ret)
+		return ret;
 	g->dev = &pdev->dev;
 	g->regmap = chip->regmap;
 

@@ -556,6 +556,7 @@ void ccci_ports_online(struct ccci_md *md, bool on);
 bool ccci_port_recv(struct ccci_md *md, const struct ccci_header *h,
 		    const void *pkt, size_t len);
 bool ccci_ports_ready(struct ccci_md *md);
+bool ccci_ports_ready(struct ccci_md *md);
 
 /* dpmaif.c */
 int rosemary_ccci_dpmaif_init(struct ccci_md *md);

@@ -38,6 +38,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -1445,6 +1446,25 @@ static int md_boot(struct ccci_md *md)
 		return 0;
 	}
 
+	/*
+	 * Make sure modemd has opened its user ports before the modem is reset
+	 * and released, or the HS1 reply and the first NVRAM/RPC requests hit
+	 * closed ports and the modem asserts on its HS2 timeout.
+	 */
+	if (limit >= 4) {
+		int waited;
+
+		for (waited = 0; waited < 5000 && !ccci_ports_ready(md);
+		     waited += 10)
+			msleep(10);
+		if (waited)
+			dev_info(md->dev, "waited %d ms for the modem's user ports\n",
+				 waited);
+		if (!ccci_ports_ready(md))
+			dev_warn(md->dev, "user ports still closed after %d ms, booting anyway\n",
+				 waited);
+	}
+
 	ccci_set_state(md, MD_STATE_BOOTING);
 	reinit_completion(&md->hs1);
 	reinit_completion(&md->hs2);
@@ -2000,7 +2020,15 @@ static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
 	if (ret)
 		return ret;
 	if (on) {
-		queue_work(system_long_wq, &md->boot_work);
+		/*
+		 * modemd writes 1 if it saw OFF/EXCEPTION just before the boot
+		 * work started. While a boot is already running, ignore it so
+		 * a duplicate work item cannot reset a modem that just reached
+		 * ready.
+		 */
+		if (READ_ONCE(md->state) != MD_STATE_BOOTING &&
+		    READ_ONCE(md->state) != MD_STATE_HS1)
+			queue_work(system_long_wq, &md->boot_work);
 	} else {
 		cancel_work_sync(&md->boot_work);
 		mutex_lock(&md->lock);
@@ -2221,6 +2249,9 @@ static int rosemary_ccci_probe(struct platform_device *pdev)
 	 * must open /dev/ccci_fs and /dev/ccci_rpc first, then write "1" to the
 	 * sysfs "boot" attribute. Writing "0" calls ccci_md_stop() cleanly.
 	 */
+	/* The modem is the AP's wakeup path for cellular, and CONN likewise for Wi-Fi. */
+	device_init_wakeup(dev, true);
+
 	dev_info(dev, "probed: stop_after %s, waiting for explicit boot=1 request (state %s)\n",
 		 stop_after ?: "?", ccci_state_name(md->state));
 	return 0;

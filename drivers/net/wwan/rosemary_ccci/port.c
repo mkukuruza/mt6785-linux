@@ -311,25 +311,24 @@ static int wwan_tx(struct wwan_port *wp, struct sk_buff *skb)
 	size_t off, n;
 	int ret = 0;
 
-	if (port->md->state != MD_STATE_READY) {
-		kfree_skb(skb);
+	/*
+	 * On an error return the WWAN core frees the skb (wwan_core.c
+	 * wwan_port_fops_write() and the GNSS write path), so only a
+	 * successful transmit consumes it here.
+	 */
+	if (port->md->state != MD_STATE_READY)
 		return -ENODEV;
-	}
 	h = kmalloc(sizeof(*h) + CCCI_MTU, GFP_KERNEL);
-	if (!h) {
-		kfree_skb(skb);
+	if (!h)
 		return -ENOMEM;
-	}
 	for (off = 0; off < skb->len && ret >= 0; off += n) {
 		n = min_t(size_t, skb->len - off, CCCI_MTU);
 		memcpy(h + 1, skb->data + off, n);
 		ret = send_payload(port, h, n, true);
 	}
 	kfree(h);
-	if (ret < 0) {
-		kfree_skb(skb);
+	if (ret < 0)
 		return ret;
-	}
 	consume_skb(skb);
 	return 0;
 }
@@ -377,6 +376,32 @@ static void port_destroy(struct ccci_md *md, int i)
 	device_unregister(md->ports[i].dev);
 	md->ports[i].dev = NULL;
 	md->ports[i].cdev_added = false;
+}
+
+/*
+ * modemd opens ccci_fs, ccci_rpc, ccci_sys and ccci_status before it serves
+ * the modem. The modem replies to HS1 (and sends its first FS/RPC requests)
+ * immediately after the runtime data goes out. If those ports are not open
+ * yet, their RX is dropped as "closed" and the modem waits until the
+ * HS2/assert timeout. The boot waits for them.
+ */
+bool ccci_ports_ready(struct ccci_md *md)
+{
+	static const char *const needed[] = {
+		"ccci_fs", "ccci_rpc", "ccci_sys", "ccci_status",
+	};
+	int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(needed); i++) {
+		for (j = 0; j < md->num_ports; j++) {
+			if (!strcmp(port_cfg[j].name, needed[i]))
+				break;
+		}
+		if (j == md->num_ports ||
+		    !atomic_read(&md->ports[j].users))
+			return false;
+	}
+	return true;
 }
 
 /**

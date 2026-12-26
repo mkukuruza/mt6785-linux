@@ -27,6 +27,17 @@
 };
 
 /*
+ * SIM1 supply. The modem uses MT6359 VSIM1 and expects it to be powered
+ * whenever the MD is up. Mainline has no PMIC RPC for VSIM1, so Linux owns
+ * the rail from boot. Without it a cold boot leaves VSIM1 off and the modem
+ * reports +CME ERROR: 10 / +ESIMS: 0 (SIM missing). This powers the SIM slot
+ * rail only. It does not turn the radio on.
+ */
+&mt6359_vsim1_ldo_reg {
+	regulator-always-on;
+};
+
+/*
  * CPU and CCI supplies, as the begonia board on the same SoC and PMIC wires them
  * (mt6785-xiaomi-begonia-common.dtsi): little cores 0-5 and the CCI on MT6359 VPROC2 ("vproc_l" in
  * the rosemary dts), big cores 6-7 on VPROC1 ("vproc_b"). Without them mediatek-cpufreq and

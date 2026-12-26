@@ -43,7 +43,7 @@
  * driver and would be silently ignored here.
  */
 &pmic {
-	accdet {
+	mt6359_accdet: accdet {
 		compatible = "mediatek,mt6359-accdet";
 
 		mediatek,mic-vol = <8>;			/* 2.8 V [L] accdet-mic-vol */
@@ -681,7 +681,7 @@
 		compatible = "mediatek,mt6785-mt6359-sound";
 		model = "Xiaomi POCO M5s";
 		mediatek,platform = <&afe>;
-		mediatek,accdet = <&pmic>;
+		mediatek,accdet = <&mt6359_accdet>;
 		aux-devs = <&spk_amp>, <&rcv_amp>;
 
 		audio-routing =

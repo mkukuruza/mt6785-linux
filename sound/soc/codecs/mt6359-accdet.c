@@ -471,10 +471,12 @@ static irqreturn_t mt6359_accdet_irq(int irq, void *data)
 					       (value & ACCDET_IRQ_MASK_SFT) == 0,
 					       0,
 					       1000);
-		if (ret) {
-			dev_err(priv->dev, "%s(), ret %d\n", __func__, ret);
-			return IRQ_NONE;
-		}
+		/*
+		 * Go on after a timeout: returning here would leave the clear bit
+		 * set and block every later ACCDET interrupt.
+		 */
+		if (ret)
+			dev_warn(priv->dev, "%s(), irq clear %d\n", __func__, ret);
 		regmap_update_bits(priv->regmap, ACCDET_IRQ_ADDR,
 				   ACCDET_IRQ_CLR_MASK_SFT, 0);
 		regmap_update_bits(priv->regmap, RG_INT_STATUS_ACCDET_ADDR,
@@ -493,11 +495,9 @@ static irqreturn_t mt6359_accdet_irq(int irq, void *data)
 						       (value & ACCDET_EINT0_IRQ_MASK_SFT) == 0,
 						       0,
 						       1000);
-			if (ret) {
-				dev_err(priv->dev, "%s(), ret %d\n", __func__,
-					ret);
-				return IRQ_NONE;
-			}
+			if (ret)
+				dev_warn(priv->dev, "%s(), eint clear %d\n",
+					 __func__, ret);
 			regmap_update_bits(priv->regmap, ACCDET_IRQ_ADDR,
 					   ACCDET_EINT0_IRQ_CLR_MASK_SFT, 0);
 			regmap_update_bits(priv->regmap,
@@ -515,11 +515,9 @@ static irqreturn_t mt6359_accdet_irq(int irq, void *data)
 						       (value & ACCDET_EINT1_IRQ_MASK_SFT) == 0,
 						       0,
 						       1000);
-			if (ret) {
-				dev_err(priv->dev, "%s(), ret %d\n", __func__,
-					ret);
-				return IRQ_NONE;
-			}
+			if (ret)
+				dev_warn(priv->dev, "%s(), eint clear %d\n",
+					 __func__, ret);
 			regmap_update_bits(priv->regmap, ACCDET_IRQ_ADDR,
 					   ACCDET_EINT1_IRQ_CLR_MASK_SFT, 0);
 			regmap_update_bits(priv->regmap,
@@ -1048,9 +1046,16 @@ static int mt6359_accdet_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static const struct of_device_id mt6359_accdet_of_match[] = {
+	{ .compatible = "mediatek,mt6359-accdet" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, mt6359_accdet_of_match);
+
 static struct platform_driver mt6359_accdet_driver = {
 	.driver = {
 		.name = "pmic-codec-accdet",
+		.of_match_table = mt6359_accdet_of_match,
 	},
 	.probe = mt6359_accdet_probe,
 };

@@ -9,7 +9,7 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-super=${SUPER:-/path/to/project/poco-m5s/backup-2026-11-14/super.img}
+super=${SUPER:-./super.img}
 out=${OUT:-$here/out}
 zig=${ZIG:-zig}
 
@@ -44,8 +44,8 @@ fi
 # touched - so the record files are copied out of the phone's own nvdata image
 # into the tree, where the daemon reads and writes them like a normal filesystem
 # (writes land in /opt/gps-engine, never on the partition).
-nvdata=${NVDATA:-$here/../../../poco-m5s/device-dump-2026-11-12/partitions/nvdata.img}
-[ -f "$nvdata" ] || nvdata=/path/to/project/poco-m5s/device-dump-2026-11-12/partitions/nvdata.img
+nvdata=./nvdata.img}
+[ -f "$nvdata" ] || nvdata=./nvdata.img
 if [ -f "$nvdata" ]; then
 	nvm=$root/mnt/vendor/nvdata
 	mkdir -p "$nvm/APCFG/APRDEB" "$nvm/APCFG/APRDCL"

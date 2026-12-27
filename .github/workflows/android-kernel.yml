@@ -1,0 +1,178 @@
+name: Android kernel (rosemary)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Linux 7.3.4-mt6785 Android kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    env:
+      ARCH: arm64
+      LLVM: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+
+    steps:
+      - name: Checkout kernel tree
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc \
+            bison \
+            ccache \
+            clang \
+            cpio \
+            flex \
+            gcc \
+            kmod \
+            libelf-dev \
+            libssl-dev \
+            lld \
+            llvm \
+            make \
+            pkg-config \
+            python3
+          clang --version
+          ld.lld --version
+          ccache --version
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: Configure Android kernel
+        run: |
+          set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
+          cp configs/mt6785-rosemary.config .config
+          scripts/kconfig/merge_config.sh -m .config configs/mt6785-rosemary-android.config
+          make ARCH=arm64 LLVM=1 CC="ccache clang" olddefconfig
+
+          for sym in \
+            CONFIG_ANDROID_BINDER_IPC \
+            CONFIG_ANDROID_BINDERFS \
+            CONFIG_DMABUF_HEAPS \
+            CONFIG_DMABUF_HEAPS_SYSTEM \
+            CONFIG_DMABUF_HEAPS_CMA \
+            CONFIG_SW_SYNC \
+            CONFIG_F2FS_FS \
+            CONFIG_FS_ENCRYPTION \
+            CONFIG_FS_VERITY \
+            CONFIG_DM_VERITY \
+            CONFIG_DM_VERITY_FEC \
+            CONFIG_SECURITY_SELINUX \
+            CONFIG_SECURITY_SELINUX_DEVELOP \
+            CONFIG_PSI \
+            CONFIG_CPUSETS \
+            CONFIG_MEMCG
+          do
+            grep -qx "$sym=y" .config || {
+              echo "::error::missing $sym=y in .config"
+              exit 1
+            }
+          done
+          grep -Eq '^CONFIG_LSM=".*selinux.*"' .config || {
+            echo "::error::SELinux is missing from CONFIG_LSM"
+            exit 1
+          }
+
+          echo "KBUILD_BUILD_TIMESTAMP=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_USER=github-actions" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_HOST=github-actions" >> "$GITHUB_ENV"
+
+          echo "Kernel release: $(make -s ARCH=arm64 LLVM=1 kernelrelease)"
+
+      - name: Build kernel and modules
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 CC="ccache clang" Image Image.gz modules
+
+      - name: Build rosemary DTB
+        run: |
+          set -euo pipefail
+          # Build only rosemary; the full dtbs target fails on the unrelated
+          # mt6785-xiaomi-begonia-* boards in this tree.
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 CC="ccache clang" mediatek/mt6785-xiaomi-rosemary.dtb
+
+      - name: Stage kernel artifacts
+        run: |
+          set -euo pipefail
+          KERNEL_RELEASE="$(make -s ARCH=arm64 LLVM=1 kernelrelease)"
+          echo "Kernel release: $KERNEL_RELEASE"
+
+          rm -rf dist
+          mkdir -p dist
+          cp arch/arm64/boot/Image dist/Image
+          cp arch/arm64/boot/Image.gz dist/Image.gz
+          cp arch/arm64/boot/dts/mediatek/mt6785-xiaomi-rosemary.dtb dist/
+          cp .config dist/config
+          cp System.map dist/System.map
+          cp Module.symvers dist/Module.symvers
+          printf '%s\n' "$KERNEL_RELEASE" > dist/kernelrelease.txt
+
+          make ARCH=arm64 LLVM=1 CC="ccache clang" \
+            INSTALL_MOD_PATH="$PWD/dist/modules-root" modules_install
+          rm -f dist/modules-root/lib/modules/*/build \
+                dist/modules-root/lib/modules/*/source
+          tar -czf "$PWD/dist/modules.tar.gz" \
+            -C "$PWD/dist/modules-root" lib/modules
+          rm -rf dist/modules-root
+
+          (
+            cd dist
+            sha256sum \
+              Image \
+              Image.gz \
+              mt6785-xiaomi-rosemary.dtb \
+              modules.tar.gz \
+              config \
+              System.map \
+              Module.symvers \
+              kernelrelease.txt > SHA256SUMS
+          )
+          ls -lh dist
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rosemary-android-kernel
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+
+      - name: Save ccache
+        if: always() && steps.ccache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}

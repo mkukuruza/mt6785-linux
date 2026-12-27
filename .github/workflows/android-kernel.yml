@@ -51,7 +51,8 @@ jobs:
             llvm \
             make \
             pkg-config \
-            python3
+            python3 \
+            xz-utils
           clang --version
           ld.lld --version
           ccache --version
@@ -81,6 +82,12 @@ jobs:
             CONFIG_DMABUF_HEAPS_CMA \
             CONFIG_SW_SYNC \
             CONFIG_F2FS_FS \
+            CONFIG_EROFS_FS \
+            CONFIG_EROFS_FS_XATTR \
+            CONFIG_EROFS_FS_SECURITY \
+            CONFIG_EROFS_FS_ZIP \
+            CONFIG_EROFS_FS_ZIP_LZMA \
+            CONFIG_EROFS_FS_ZIP_ZSTD \
             CONFIG_FS_ENCRYPTION \
             CONFIG_FS_VERITY \
             CONFIG_DM_VERITY \
@@ -125,43 +132,75 @@ jobs:
           KERNEL_RELEASE="$(make -s ARCH=arm64 LLVM=1 kernelrelease)"
           echo "Kernel release: $KERNEL_RELEASE"
 
-          rm -rf dist
-          mkdir -p dist
-          cp arch/arm64/boot/Image dist/Image
+          rm -rf dist dist-debug
+          mkdir -p dist dist-debug
+          # Image.gz is what Android boot images consume; keep the raw Image
+          # out of the download (gunzip -c Image.gz > Image if needed).
           cp arch/arm64/boot/Image.gz dist/Image.gz
           cp arch/arm64/boot/dts/mediatek/mt6785-xiaomi-rosemary.dtb dist/
           cp .config dist/config
-          cp System.map dist/System.map
-          cp Module.symvers dist/Module.symvers
           printf '%s\n' "$KERNEL_RELEASE" > dist/kernelrelease.txt
+
+          # Debug/out-of-tree-module files live in a small separate artifact.
+          cp System.map dist-debug/System.map
+          cp Module.symvers dist-debug/Module.symvers
 
           make ARCH=arm64 LLVM=1 CC="ccache clang" \
             INSTALL_MOD_PATH="$PWD/dist/modules-root" modules_install
-          rm -f dist/modules-root/lib/modules/*/build \
-                dist/modules-root/lib/modules/*/source
-          tar -czf "$PWD/dist/modules.tar.gz" \
-            -C "$PWD/dist/modules-root" lib/modules
-          rm -rf dist/modules-root
+          MODS_DIR="$PWD/dist/modules-root/lib/modules/$KERNEL_RELEASE"
+          FILTERED_ROOT="$PWD/dist/modules-filtered"
+          FILTERED_DIR="$FILTERED_ROOT/lib/modules/$KERNEL_RELEASE"
+          mkdir -p "$FILTERED_DIR/kernel"
+
+          # Package only the modules used by rosemary and the Android stack.
+          # The base Debian config builds ~960 modules (~62 MB uncompressed)
+          # including unrelated GPU/ethernet/filesystem drivers.
+          while IFS= read -r rel; do
+            case "$rel" in
+              ''|'#'*) continue ;;
+            esac
+            src="$MODS_DIR/kernel/$rel"
+            if [ ! -f "$src" ]; then
+              echo "::error::module list entry was not built: $rel"
+              exit 1
+            fi
+            install -D -m 0644 "$src" "$FILTERED_DIR/kernel/$rel"
+          done < configs/mt6785-rosemary-modules.txt
+
+          cp "$MODS_DIR"/modules.builtin* "$MODS_DIR"/modules.order "$FILTERED_DIR/"
+          depmod -b "$FILTERED_ROOT" "$KERNEL_RELEASE"
+          tar -C "$FILTERED_ROOT" -cJf "$PWD/dist/modules.tar.xz" lib/modules
+          rm -rf "$PWD/dist/modules-root" "$FILTERED_ROOT"
 
           (
             cd dist
             sha256sum \
-              Image \
               Image.gz \
               mt6785-xiaomi-rosemary.dtb \
-              modules.tar.gz \
+              modules.tar.xz \
               config \
-              System.map \
-              Module.symvers \
               kernelrelease.txt > SHA256SUMS
           )
-          ls -lh dist
+          (
+            cd dist-debug
+            sha256sum System.map Module.symvers > SHA256SUMS
+          )
+          ls -lh dist dist-debug
+          echo "Packaged modules: $(tar -tJf dist/modules.tar.xz | grep -c '\.ko$')"
 
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v7.0.2
         with:
           name: rosemary-android-kernel
           path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload kernel debug files
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rosemary-android-kernel-debug
+          path: dist-debug/
           if-no-files-found: error
           retention-days: 30
 

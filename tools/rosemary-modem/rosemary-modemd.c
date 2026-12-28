@@ -109,10 +109,10 @@
 #define NO_ATTR		-12
 
 /*
- * OWNER RULE (17.11): the SIM is Russian and roams on Magticom, so every call,
- * message and data byte costs money. This daemon brings the modem up with the
- * RADIO OFF and must never send CFUN=1, COPS (other than the read-only COPS?),
- * CGACT, ATD or CMGS/CMGW. CFUN=0 is minimum functionality: the SIM stays
+ * Network registration, calls, SMS and data can incur charges.
+ * Keep the radio off during testing. Never send CFUN=1, COPS
+ * (except the read-only COPS?), CGACT, ATD or CMGS/CMGW.
+ * CFUN=0 is minimum functionality: the SIM stays
  * readable for CPIN? and the port answers, but nothing registers and no context
  * opens. MIUI's RIL sends ESIMS / EBOOT before powering the radio, so those stay.
  *

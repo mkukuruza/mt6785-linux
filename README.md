@@ -1,6 +1,8 @@
 # mt6785-linux (`linux-7.3.9` branch)
 
-> Status: host-verified only. This branch hasn't booted on the POCO M5s. For the phone-tested Linux 7.3.4 kernel (`v0.3.0`), use `main`. For the newer Linux 7.4 kernel currently running on our test phone, use `linux-7.4`.
+> **Build tested only.** We built this tree on a build host. The earlier 7.3.9 phone trials used separate development builds. For the POCO M5s results from `7.4.0-p740d`, see [linux-7.4](https://github.com/mkukuruza/mt6785-linux/tree/linux-7.4).
+>
+> Remove Bluetooth addresses and raw packets before sharing a kernel log. The driver on this branch can print both, even if you turn off packet tracing after startup.
 
 This branch holds Linux 7.3.9 for the MediaTek MT6785 (Helio G90T / Helio G95) in one tree with the in-tree connectivity drivers, TEE, `tools/rosemary-modem`, and `tools/audio-ucm`.
 

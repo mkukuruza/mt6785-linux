@@ -13,12 +13,12 @@ the modem, not to the SoC; what changed is every board-specific value, and each
 changed line in the sources below says which row of the delta table
 (`poco-m5s/research/native/4-modem/3-userspace.md` §4) it comes from.
 
-> **Owner rule, 17.11: the SIM is Russian and on Magticom it roams, so every call, message and
-> data byte costs money.** The driver and every test bring the modem up with the **radio off
-> (`AT+CFUN=0`)**, and nothing we run may send `AT+CFUN=1`, any `AT+COPS` form other than the
-> read-only `AT+COPS?`, `AT+CGACT`, `ATD`, `AT+CMGS`/`+CMGW`, or anything else that registers,
-> attaches or opens a data context. ModemManager raises the radio by itself when it initialises a
-> modem, so it must stay away from the port (`ID_MM_DEVICE_IGNORE`) until the owner says otherwise.
+> **Keep the radio off during offline tests.** The daemon requests `AT+CFUN=0`.
+> ModemManager can enable the radio during initialisation. Keep the port
+> excluded with `ID_MM_DEVICE_IGNORE`. Registration, calls, SMS and data
+> can incur charges. Do not send `AT+CFUN=1`, network selection commands,
+> `AT+CGACT`, `ATD`, `AT+CMGS` or `AT+CMGW`. Only query operator selection
+> with `AT+COPS?`. Do not register, attach or open a data context.
 > Checks are the read-only ones: `AT`, `ATI`, `AT+CGMR`, `AT+CPIN?`, `AT+CSQ`, `AT+CFUN?`,
 > `AT+CREG?`, `AT+CEREG?`, `AT+COPS?`, `AT+CGDCONT?`.
 

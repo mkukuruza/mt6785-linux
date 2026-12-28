@@ -20,6 +20,19 @@ obj-$(CONFIG_BT_MRVL)		+= btmrvl.o
 obj-$(CONFIG_BT_MRVL_SDIO)	+= btmrvl_sdio.o
 obj-$(CONFIG_BT_MTKSDIO)	+= btmtksdio.o
 obj-$(CONFIG_BT_MTKUART)	+= btmtkuart.o
+
+# Same WMT/STP headers and platform settings as the MT6785 transport.
+CFLAGS_btmtkbtif.o += -DMTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+CFLAGS_btmtkbtif.o += -DWMT_IDC_SUPPORT=0
+CFLAGS_btmtkbtif.o += -DWMT_PLAT_ALPS=1
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/common/common_main/include
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/common/common_main/linux/include
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/compat/include
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/common
+CFLAGS_btmtkbtif.o += -include $(srctree)/drivers/misc/mediatek/connectivity/compat/include/mtk-bsp-compat.h
+
+obj-$(CONFIG_BT_MTKBTIF) += btmtkbtif.o
+
 obj-$(CONFIG_BT_QCOMSMD)	+= btqcomsmd.o
 obj-$(CONFIG_BT_BCM)		+= btbcm.o
 obj-$(CONFIG_BT_RTL)		+= btrtl.o

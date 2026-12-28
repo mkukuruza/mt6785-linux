@@ -2838,7 +2838,7 @@ static bool mt6785_scp_in_image(const u8 *raw, size_t raw_len, const char *s, si
 static void mt6785_scp_clock_state(struct mtk_scp *scp, const char *when)
 {
 	void __iomem *clk = scp->cluster->reg_base + MT6785_SCP_CLK_BLOCK;
-	unsigned int i, sel = 0;
+	unsigned int i;
 	u32 cfg0 = 0;
 	struct regmap *topckgen;
 
@@ -3218,7 +3218,7 @@ static int mt6785_scp_slp_prot_clear(struct mtk_scp *scp)
 
 	if (regmap_read(infracfg, MT6785_INFRACFG_SLP_PROT_SET, &val))
 		return 0;
-	dev_info(scp->dev, "sleep protect released: %#x = %#x (bits %#x must be 0)\n",
+	dev_info(scp->dev, "sleep protect released: %#x = %#x (bits %#lx must be 0)\n",
 		 MT6785_INFRACFG_SLP_PROT_SET, val,
 		 MT6785_SCP_TO_INFRA_BIT | MT6785_SCP_TO_AUDIO_BIT);
 

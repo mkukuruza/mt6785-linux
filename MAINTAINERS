@@ -8492,7 +8492,7 @@ F:	Documentation/devicetree/bindings/display/panel/samsung,s6e8aa5x01-ams561ra01
 F:	drivers/gpu/drm/panel/panel-samsung-s6e8fc0-m1906f9.c
 
 FOCALTECH FT3418 TOUCHSCREEN
-M:	kalpak <307643502+kalpakprod@users.noreply.github.com>
+M:	kalpak <307643502+mkukuruza@users.noreply.github.com>
 S:	Maintained
 F:	Documentation/devicetree/bindings/input/touchscreen/focaltech,ft3418.yaml
 F:	drivers/input/touchscreen/focaltech-ft3418.c

@@ -362,6 +362,18 @@ static int mt6785_mt6359_init(struct snd_soc_pcm_runtime *rtd)
 	if (ret)
 		return ret;
 
+	/*
+	 * The pin kctl above only reports SND_JACK_HEADPHONE, which is also
+	 * set for a headset with a microphone. Expose the microphone bit as
+	 * its own CARD iface kcontrol so userspace can tell plain headphones
+	 * from a headset (mainline audio HAL UCM JackControl "Headset Mic").
+	 */
+	ret = snd_jack_add_new_kctl(mt6785_mt6359_jack.jack, "Headset Mic",
+				    SND_JACK_MICROPHONE);
+	if (ret)
+		dev_warn(rtd->card->dev,
+			 "failed to add Headset Mic jack control: %d\n", ret);
+
 	return mt6359_accdet_enable_jack_detect(mt6785_mt6359_accdet,
 						&mt6785_mt6359_jack);
 }

@@ -45,6 +45,7 @@ jobs:
             flex \
             gcc \
             kmod \
+            libclang-dev \
             libelf-dev \
             libssl-dev \
             lld \
@@ -56,6 +57,24 @@ jobs:
           clang --version
           ld.lld --version
           ccache --version
+
+      - name: Install Rust toolchain for kernel drivers
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component rust-src
+          rustup default stable
+          if ! command -v bindgen >/dev/null 2>&1 || \
+             ! printf '%s\n' "$(bindgen --version | awk '{print $2}')" "0.71.1" | sort -V -C; then
+            cargo install --locked bindgen-cli
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          bindgen --version
 
       - name: Restore ccache
         id: ccache
@@ -107,6 +126,22 @@ jobs:
             echo "::error::SELinux is missing from CONFIG_LSM"
             exit 1
           }
+          for sym in CONFIG_RUST; do
+            grep -qx "$sym=y" .config || {
+              echo "::error::missing $sym=y in .config"
+              exit 1
+            }
+          done
+          for sym in CONFIG_REGULATOR_WL2866D CONFIG_CHARGER_LN8000; do
+            grep -qx "$sym=m" .config || {
+              echo "::error::missing $sym=m in .config"
+              exit 1
+            }
+          done
+          if grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' .config; then
+            echo "::error::Rust binder must stay disabled (C binder is used)"
+            exit 1
+          fi
 
           echo "KBUILD_BUILD_TIMESTAMP=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
           echo "KBUILD_BUILD_USER=github-actions" >> "$GITHUB_ENV"

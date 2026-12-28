@@ -75,9 +75,11 @@ drivers/phy/mediatek/phy-mtk-hdmi-drv.ko
 drivers/phy/mediatek/phy-mtk-mipi-csi-0-5.ko
 drivers/phy/mediatek/phy-mtk-mipi-dsi-drv.ko
 drivers/phy/mediatek/phy-mtk-pcie.ko
+drivers/power/supply/ln8000_charger.ko
 drivers/power/supply/mt6359_gauge.ko
 drivers/pwm/pwm-mediatek.ko
 drivers/pwm/pwm-mtk-disp.ko
+drivers/regulator/wl2866d.ko
 drivers/remoteproc/mtk_scp.ko
 drivers/remoteproc/mtk_scp_ipi.ko
 drivers/rpmsg/mtk_rpmsg.ko

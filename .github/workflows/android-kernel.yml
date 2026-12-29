@@ -196,6 +196,10 @@ jobs:
             esac
             src="$MODS_DIR/kernel/$rel"
             if [ ! -f "$src" ]; then
+              if grep -qx "kernel/$rel" "$MODS_DIR/modules.builtin"; then
+                echo "Skipping built-in module: $rel"
+                continue
+              fi
               echo "::error::module list entry was not built: $rel"
               exit 1
             fi

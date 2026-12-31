@@ -158,7 +158,8 @@ static const struct dma_fence_ops drm_crtc_fence_ops;
 
 static struct drm_crtc *fence_to_crtc(struct dma_fence *fence)
 {
-	BUG_ON(rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops);
+	if (WARN_ON_ONCE(rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops))
+		return NULL;
 	return container_of(fence->extern_lock, struct drm_crtc, fence_lock);
 }
 
@@ -166,12 +167,18 @@ static const char *drm_crtc_fence_get_driver_name(struct dma_fence *fence)
 {
 	struct drm_crtc *crtc = fence_to_crtc(fence);
 
+	if (unlikely(!crtc || !crtc->dev || !crtc->dev->driver))
+		return "drm-crtc";
+
 	return crtc->dev->driver->name;
 }
 
 static const char *drm_crtc_fence_get_timeline_name(struct dma_fence *fence)
 {
 	struct drm_crtc *crtc = fence_to_crtc(fence);
+
+	if (unlikely(!crtc || !crtc->timeline_name))
+		return "unknown";
 
 	return crtc->timeline_name;
 }
